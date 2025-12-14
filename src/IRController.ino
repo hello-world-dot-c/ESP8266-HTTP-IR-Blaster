@@ -30,7 +30,7 @@ const unsigned int captureBufSize = 1024;                      // Size of the IR
 const bool monitorState = true;                                // Monitor device state using external USB power detection
 const char* stateKey = "state";                                // Key to use for state power reporting
 
-const bool mqtt_publish = false;                               // Publish MQTT device state
+const bool mqtt_publish = true;                               // Publish MQTT device state
 
 #if defined(ARDUINO_ESP8266_WEMOS_D1R1) || defined(ARDUINO_ESP8266_WEMOS_D1MINI) || defined(ARDUINO_ESP8266_WEMOS_D1MINIPRO) || defined(ARDUINO_ESP8266_WEMOS_D1MINILITE)
 const uint16_t  pinr1 = D5;                                    // Receiving pin (GPIO14)
@@ -52,13 +52,19 @@ const uint16_t  pinp1 = 13;                                    // Transmitting p
 
 #if enabledMQTT == 1
 #include <PubSubClient.h>
+#endif
+
+// Declare secure client; whether it's used depends on `disableTLS` and runtime port selection
 WiFiClientSecure secureClient;
-PubSubClient mqtt_client(secureClient);
-#else
+extern WiFiClient client; // defined later
+PubSubClient *mqtt_client = NULL; // allocated in setup based on port (TLS vs plain)
+
+// Include SHA256/OTA/MDNS/NTP when either MQTT is disabled or TLS is disabled
+#if !(defined(enabledMQTT) && enabledMQTT == 1 && defined(disableTLS) && disableTLS == 0)
 #include <ArduinoOTA.h>
 #include <ESP8266mDNS.h>
 #include "sha256.h"
-static const char ntpServerName[] = "time.google.com";
+static const char ntpServerName[] = "fritz.box"; //"time.google.com";
 unsigned int localPort = 8888;                                 // Local port to listen for UDP packets
 WiFiUDP ntpUDP;
 #endif
@@ -77,9 +83,12 @@ char user_id[60] = "";
 
 // MQTT settings
 char mqtt_host[100] = "";
-char mqtt_port_str[6] = "8883";
+char mqtt_port_str[6] = "1883";
 char mqtt_user[20] = "";
 char mqtt_pass[20] = "";
+// MQTT topic prefixes (command subscribe / telemetry publish)
+const char mqttSub[] = "cmnd";
+const char mqttPub[] = "tele";
 
 // Static IP settings
 char static_ip[16];
@@ -140,7 +149,7 @@ Code last_recv;
 Code last_recv_2;
 Code last_send;
 Code last_send_2;
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
 Code last_recv_3;
 Code last_recv_4;
 Code last_recv_5;
@@ -186,10 +195,22 @@ bool validUID(char* user_id) {
 //+=============================================================================
 // Valid EPOCH time retrieval
 //
-bool validEPOCH(time_t timenow) {
+bool validEPOCH(time_t timenow, const char* source = nullptr) {
+  // Threshold roughly corresponds to year ~1999 (safe lower bound)
   if (timenow < 922838400) {
-    Serial.println("Epoch time from timeServer is unexpectedly old, probably failed connection to the time server. Check your network settings");
+    String server = (source != nullptr) ? String(source) : String("(unknown)");
+    Serial.println("Epoch time from time server appears invalid or unexpectedly old. Possible NTP failure.");
+    Serial.println("  Server contacted: " + server);
+    Serial.print("  Raw epoch returned: ");
     Serial.println(timenow);
+
+    time_t assumedNow = now() - (timeZone * SECS_PER_HOUR);
+    Serial.print("  Assumed local epoch now: ");
+    Serial.println(assumedNow);
+    Serial.print("  Assumed local time (HH:MM:SS): ");
+    Serial.println(epochToString(assumedNow));
+
+    Serial.println("  If this persists, check network connectivity and that the NTP server is reachable.");
     return false;
   }
   return true;
@@ -209,6 +230,22 @@ String epochToString(time_t timenow) {
   unsigned long seconds = (timenow % 60);
   String secondStr = seconds < 10 ? "0" + String(seconds) : String(seconds);
   return hourStr + ":" + minuteStr + ":" + secondStr;
+}
+
+
+//+=============================================================================
+// Format epoch to ISO datetime string YYYY-MM-DD HH:MM:SS (local)
+//
+String formatEpochISO(time_t timenow) {
+  char buf[32];
+  int Y = year(timenow);
+  int M = month(timenow);
+  int D = day(timenow);
+  int h = hour(timenow);
+  int m = minute(timenow);
+  int s = second(timenow);
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d", Y, M, D, h, m, s);
+  return String(buf);
 }
 
 //+=============================================================================
@@ -241,7 +278,7 @@ bool validateHMAC(String epid, String mid, String timestamp, String signature, I
       Serial.print("MID: ");
       Serial.println(mid);
       timeAuthError = timediff;
-      validEPOCH(timenow);
+      validEPOCH(timenow, ntpServerName);
       return false;
     }
 
@@ -613,6 +650,13 @@ void setup() {
   // Turn off the led in 2s
   ticker.attach(2, disableLed);
 
+  // Compile-time diagnostic: indicate whether NTP/OTA/MDNS block was compiled in
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
+  Serial.println("BUILD: NTP/OTA/MDNS compiled in (runtime will start UDP/NTP)");
+#else
+  Serial.println("BUILD: NTP/OTA/MDNS NOT compiled in (no UDP/NTP will run)");
+#endif
+
   Serial.print("Local IP: ");
   Serial.println(WiFi.localIP().toString());
   Serial.print("DNS IP: ");
@@ -627,22 +671,41 @@ void setup() {
   // MQTT
   const char fingerprint[] = "4F 75 27 A0 9B E2 23 85 5E B0 63 DA 40 73 51 D8 0E 7B 70 2E";
 
+  // If no Amazon user_id provided, fall back to hostname so MQTT topics still work.
+  if (String(user_id).length() == 0) {
+    Serial.println("No Amazon user_id configured; falling back to hostname for MQTT topics.");
+    Serial.println("Using hostname as user_id: " + String(host_name));
+    strncpy(user_id, host_name, 60);
+  } else {
+    Serial.println("Amazon user_id configured: " + String(user_id));
+  }
+
   if (mqtt_enabled()) {
-    secureClient.setFingerprint(fingerprint);
-    mqtt_client.setBufferSize(packetSize);
+    // Allocate PubSubClient using secure or plain transport depending on port
+    if (mqtt_client == NULL) {
+      if (mqtt_port == 8883 && disableTLS == 0) {
+        mqtt_client = new PubSubClient(secureClient);
+        secureClient.setFingerprint(fingerprint);
+      } else {
+        mqtt_client = new PubSubClient(client);
+      }
+    }
+    mqtt_client->setBufferSize(packetSize);
     IPAddress mqtt_ip;
     if (mqtt_ip.fromString(mqtt_host)) {
       Serial.println("MQTT IP: " + String(mqtt_host));
-      mqtt_client.setServer(mqtt_ip, mqtt_port);
+      mqtt_client->setServer(mqtt_ip, mqtt_port);
     } else {
       Serial.println("MQTT host: " + String(mqtt_host));
-      mqtt_client.setServer(mqtt_host, mqtt_port);
+      mqtt_client->setServer(mqtt_host, mqtt_port);
     }
-    mqtt_client.setCallback(mqtt_callback);
+    mqtt_client->setCallback(mqtt_callback);
   } else {
-    Serial.println("MQTT not functional, MQTT server, device name, and user_id must be set");
+    Serial.println("MQTT not functional: please set 'MQTT server' and 'Device name' in the configuration. Current mqtt_host='" + String(mqtt_host) + "' hostname='" + String(host_name) + "'");
   }
-#else
+#endif
+
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   if (enableMDNSServices) {
     // Configure OTA Update
     ArduinoOTA.setPort(8266);
@@ -840,7 +903,7 @@ void setup() {
         sendCodePage(last_recv);
       } else if (id == 2 && last_recv_2.valid) {
         sendCodePage(last_recv_2);
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
       } else if (id == 3 && last_recv_3.valid) {
         sendCodePage(last_recv_3);
       } else if (id == 4 && last_recv_4.valid) {
@@ -913,10 +976,19 @@ void setup() {
       Serial.println("No errors detected with security configuration");
     }
 
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
     // Validation check time
-    time_t timenow = now() - (timeZone * SECS_PER_HOUR);
-    bool validEpoch = validEPOCH(timenow);
+    // Try to get NTP time immediately; caller will log failure if zero
+    time_t ntpSync = getNtpTime();
+    time_t timenow = (ntpSync > 0) ? ntpSync : now() - (timeZone * SECS_PER_HOUR);
+    bool validEpoch = validEPOCH(timenow, ntpServerName);
+    if (validEpoch) {
+      Serial.print("EPOCH time obtained for security checks: ");
+      Serial.print(formatEpochISO(timenow));
+      Serial.print(" (epoch: ");
+      Serial.print(timenow);
+      Serial.println(")");
+    }
     if (validEpoch) {
       Serial.println("EPOCH time obtained for security checks");
     } else {
@@ -1015,11 +1087,11 @@ void readState() {
 // Publish state
 //
 void publishState() {
-  if (mqtt_enabled() && mqtt_client.connected() && mqtt_publish) {
-    String pub = String(user_id) + "." + String(host_name) + ".state";
+  if (mqtt_enabled() && mqtt_client && mqtt_client->connected() && mqtt_publish) {
+    String pub = String(mqttPub) + "/" + String(host_name) + "/state";
     String state;
     serializeJson(deviceState, state);
-    bool result = mqtt_client.publish(pub.c_str(), state.c_str());
+    bool result = mqtt_client->publish(pub.c_str(), state.c_str());
     Serial.println("MQTT Publish returned " + result);
   }
 }
@@ -1115,7 +1187,9 @@ boolean securityCheck(ESP8266WebServer *server, char* user_id) {
 // MQTT Enabled
 //
 boolean mqtt_enabled() {
-  return (String(mqtt_host).length() > 0) && (String(user_id).length() > 0) && (String(host_name).length() > 0);
+  // MQTT is considered enabled when a server and hostname are configured.
+  // `user_id` is optional; if it's empty we will fall back to using the hostname.
+  return (String(mqtt_host).length() > 0) && (String(host_name).length() > 0);
 }
 
 
@@ -1129,18 +1203,21 @@ boolean mqtt_connect() {
 
   Serial.print("Attempting MQTT connection... ");
   // Attempt to connect
-  if ((String(mqtt_user).length() == 0 && mqtt_client.connect(clientId.c_str())) || mqtt_client.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
-    String sub = String(user_id) + "." + String(host_name);
-    mqtt_client.subscribe(sub.c_str());
-    Serial.println("MQTT connected");
-    Serial.print("Subscribed to ");
-    Serial.println(sub);
-    publishState();
-  } else {
-    Serial.print("Failed, rc=");
-    Serial.println(mqtt_client.state());
+  if (mqtt_client) {
+    if ((String(mqtt_user).length() == 0 && mqtt_client->connect(clientId.c_str())) || mqtt_client->connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
+      String sub = String(mqttSub) + "/" + String(host_name) + "/sendir";
+      mqtt_client->subscribe(sub.c_str());
+      Serial.println("MQTT connected");
+      Serial.print("Subscribed to ");
+      Serial.println(sub);
+      publishState();
+    } else {
+      Serial.print("Failed, rc=");
+      Serial.println(mqtt_client->state());
+    }
+    return mqtt_client->connected();
   }
-  return mqtt_client.connected();
+  return false;
 }
 
 
@@ -1164,8 +1241,13 @@ void mqtt_callback(char* topic, byte * payload, unsigned int length) {
   }
   root.clear();
 }
-#else
+#endif
 
+
+// When MQTT is disabled, or when MQTT is enabled but TLS is disabled at build-time,
+// include NTP/OTA/MDNS functionality. This allows time synchronization to run even
+// when `enabledMQTT==1` as long as `disableTLS==1`.
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
 
 //+=============================================================================
 // NTP Code
@@ -1191,12 +1273,19 @@ time_t getNtpTime()
     if (size >= NTP_PACKET_SIZE) {
       Serial.println("Receive NTP Response");
       ntpUDP.read(packetBuffer, NTP_PACKET_SIZE);  // read packet into the buffer
-      unsigned long secsSince1900;
-      // convert four bytes starting at location 40 to a long integer
-      secsSince1900 =  (unsigned long)packetBuffer[40] << 24;
-      secsSince1900 |= (unsigned long)packetBuffer[41] << 16;
-      secsSince1900 |= (unsigned long)packetBuffer[42] << 8;
-      secsSince1900 |= (unsigned long)packetBuffer[43];
+      unsigned long secsSince1900 = 0UL;
+      // convert four bytes starting at location 40 to a long integer (big-endian)
+      secsSince1900  = ((unsigned long)packetBuffer[40] << 24);
+      secsSince1900 |= ((unsigned long)packetBuffer[41] << 16);
+      secsSince1900 |= ((unsigned long)packetBuffer[42] << 8);
+      secsSince1900 |= ((unsigned long)packetBuffer[43]);
+
+      // Basic validation: secsSince1900 should be >= NTP epoch offset
+      if (secsSince1900 < 2208988800UL) {
+        Serial.println("  Warning: NTP seconds field is unexpectedly small — possible non-NTP response or truncated packet.");
+        return 0; // indicate failure to caller
+      }
+
       return secsSince1900 - 2208988800UL + timeZone * SECS_PER_HOUR;
     }
   }
@@ -1266,11 +1355,11 @@ void sendHeader(int httpcode) {
   server->sendContent_P("      <div class='row'>\n");
   server->sendContent_P("        <div class='col-md-12'>\n");
   server->sendContent_P("          <ul class='nav nav-pills'>\n");
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   server->sendContent_P("            <li class='active'>\n");
   server->sendContent_P(("              <a href='http://" + String(host_name) + ".local" + ":" + String(port) + "'>Hostname <span class='badge'>" + String(host_name) + ".local" + ":" + String(port) + "</span></a></li>\n").c_str());
 #else
-  if (mqtt_client.connected()) {
+  if (mqtt_client && mqtt_client->connected()) {
   server->sendContent_P("            <li class='active'>\n");
   server->sendContent_P(("              <a href='#' title='" + String(mqtt_host) + ":" + String(mqtt_port_str) + "'>MQTT <span class='badge'>Connected</span></a></li>\n").c_str());
   } else {
@@ -1303,7 +1392,10 @@ void sendHeader(int httpcode) {
 void sendFooter() {
 #if enabledMQTT == 1
   server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>" + String(millis()) + "ms uptime</em></div></div>\n").c_str());
-  server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Device in MQTT mode, HTTP commands and SHA256 HTTP authentincation disabled to save memory, TLS based MQTT SSL enabled</em></div></div>");
+  // Dynamically display TLS vs plain MQTT status and show which user_id is used
+  String tlsMsg = (mqtt_port == 8883) ? "TLS based MQTT (SSL) enabled" : "MQTT using plain (non-TLS) connection";
+  server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>Device in MQTT mode, HTTP commands and SHA256 HTTP authentication disabled to save memory, " + tlsMsg + "</em></div></div>").c_str());
+  server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>MQTT topics: commands subscribe to '" + String(mqttSub) + "/" + String(host_name) + "/sendir' and device state will be published to '" + String(mqttPub) + "/" + String(host_name) + "/state'.</em></div></div>").c_str());
   server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Device in MQTT mode, mDNS services, NTP, and ArduinoOTA disabled, not compatible with MQTT due to memory limiations</em></div></div>");
 #else
   server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>" + String(millis()) + "ms uptime; EPOCH " + String(now() - (timeZone * SECS_PER_HOUR)) + "</em> / <em id='jepoch'></em> ( <em id='jdiff'></em> )</div></div>\n").c_str());
@@ -1363,7 +1455,7 @@ void sendHomePage(String message, String header, int type, int httpcode) {
   server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send.timestamp) + "</td><td><code>" + String(last_send.data) + "</code></td><td><code>" + String(last_send.encoding) + "</code></td><td><code>" + String(last_send.bits) + "</code></td><td><code>" + String(last_send.address) + "</code></td></tr>\n").c_str());
   if (last_send_2.valid)
   server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_2.timestamp) + "</td><td><code>" + String(last_send_2.data) + "</code></td><td><code>" + String(last_send_2.encoding) + "</code></td><td><code>" + String(last_send_2.bits) + "</code></td><td><code>" + String(last_send_2.address) + "</code></td></tr>\n").c_str());
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   if (last_send_3.valid)
   server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_3.timestamp) + "</td><td><code>" + String(last_send_3.data) + "</code></td><td><code>" + String(last_send_3.encoding) + "</code></td><td><code>" + String(last_send_3.bits) + "</code></td><td><code>" + String(last_send_3.address) + "</code></td></tr>\n").c_str());
   if (last_send_4.valid)
@@ -1387,7 +1479,7 @@ void sendHomePage(String message, String header, int type, int httpcode) {
   server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=1'>" + epochToString(last_recv.timestamp) + "</a></td><td><code>" + String(last_recv.data) + "</code></td><td><code>" + String(last_recv.encoding) + "</code></td><td><code>" + String(last_recv.bits) + "</code></td><td><code>" + String(last_recv.address) + "</code></td></tr>\n").c_str());
   if (last_recv_2.valid)
   server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=2'>" + epochToString(last_recv_2.timestamp) + "</a></td><td><code>" + String(last_recv_2.data) + "</code></td><td><code>" + String(last_recv_2.encoding) + "</code></td><td><code>" + String(last_recv_2.bits) + "</code></td><td><code>" + String(last_recv_2.address) + "</code></td></tr>\n").c_str());
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   if (last_recv_3.valid)
   server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=3'>" + epochToString(last_recv_3.timestamp) + "</a></td><td><code>" + String(last_recv_3.data) + "</code></td><td><code>" + String(last_recv_3.encoding) + "</code></td><td><code>" + String(last_recv_3.bits) + "</code></td><td><code>" + String(last_recv_3.address) + "</code></td></tr>\n").c_str());
   if (last_recv_4.valid)
@@ -1515,7 +1607,7 @@ int rokuCommand(String ip, String data, int repeat, int rdelay) {
     Serial.println(url);
     Serial.println("Sending roku command");
   
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
     copyCode(last_send_4, last_send_5);
     copyCode(last_send_3, last_send_4);
     copyCode(last_send_2, last_send_3);
@@ -1797,7 +1889,7 @@ void irblast(String type, String dataStr, unsigned int len, int rdelay, int puls
 
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   copyCode(last_send_4, last_send_5);
   copyCode(last_send_3, last_send_4);
   copyCode(last_send_2, last_send_3);
@@ -1832,7 +1924,7 @@ void pronto(JsonArray &pronto, int rdelay, int pulse, int repeat, IRsend irsend)
   }
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   copyCode(last_send_4, last_send_5);
   copyCode(last_send_3, last_send_4);
   copyCode(last_send_2, last_send_3);
@@ -1868,7 +1960,7 @@ void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int repeat, IRsend
 
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   copyCode(last_send_4, last_send_5);
   copyCode(last_send_3, last_send_4);
   copyCode(last_send_2, last_send_3);
@@ -1935,7 +2027,7 @@ void loop() {
   // Serial.println(ESP.getFreeHeap());
 #if enabledMQTT == 1
   if (mqtt_enabled()) {
-    if (!mqtt_client.connected()) {
+    if (!mqtt_client || !mqtt_client->connected()) {
       long now = millis();
       if (now - mqtt_lastReconnectAttempt > 5000) {
         mqtt_lastReconnectAttempt = now;
@@ -1946,7 +2038,7 @@ void loop() {
       }
     } else {
       // Client connected
-      mqtt_client.loop();
+      mqtt_client->loop();
       if (digitalRead(pinp1) != lastState) {
         Serial.println("State updated");
         readState();
@@ -1965,7 +2057,7 @@ void loop() {
     Serial.println("Signal received:");
     fullCode(&results);                                           // Print the singleline value
     dumpCode(&results);                                           // Output the results as source code
-#if enabledMQTT == 0                                              // Save memory by only caching the last 2 commands in MQTT mode
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)                                              // Save memory by only caching the last 2 commands in MQTT mode
     copyCode(last_recv_4, last_recv_5);                           // Pass
     copyCode(last_recv_3, last_recv_4);                           // Pass
     copyCode(last_recv_2, last_recv_3);                           // Pass
