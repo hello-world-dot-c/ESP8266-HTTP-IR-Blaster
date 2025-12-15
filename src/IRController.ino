@@ -143,7 +143,8 @@ class Code {
 void sendCodePage(Code selCode);
 void sendCodePage(Code selCode, int httpcode);
 void cvrtCode(Code& codeData, decode_results *results);
-void copyCode (Code& c1, Code& c2);
+void copyCode (Code& c1, Code& c2); 
+void sendSequenceForm(int editId);
 
 Code last_recv;
 Code last_recv_2;
@@ -179,6 +180,267 @@ void resetReceive() {
   }
 }
 
+
+//+=============================================================================
+// Sequence editor form
+// editId == 0 -> new sequence, >0 -> edit existing (1-based index)
+//+=============================================================================
+void sendSequenceForm(int editId) {
+  sendHeader(200);
+  server->sendContent_P("<div class='row'><div class='col-md-12'><h2>");
+  if (editId > 0) server->sendContent_P("Edit Sequence");
+  else server->sendContent_P("Add New Sequence");
+  server->sendContent_P("</h2></div></div>");
+
+  // Load commands for dropdown - extract names into String array to save memory
+  // This avoids keeping the full JSON document in memory
+  std::vector<String> cmdNames;
+  if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+    File f = LittleFS.open("/commands.json","r");
+    if (f) {
+      size_t fileSize = f.size();
+      // Calculate capacity: file size + 20% overhead, cap at 16KB to be safe
+      size_t calculatedCapacity = (size_t)(fileSize * 1.2);
+      size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
+      if (docCapacity < 1024) docCapacity = 1024;
+      
+      DynamicJsonDocument cmdDocs(docCapacity);
+      DeserializationError err = deserializeJson(cmdDocs, f);
+      f.close();
+      if (err) {
+        Serial.print("sendSequenceForm: commands.json deserialize error: ");
+        Serial.print(err.c_str());
+        Serial.print(" (fileSize=");
+        Serial.print(fileSize);
+        Serial.print(", capacity=");
+        Serial.print(docCapacity);
+        Serial.println(")");
+      } else if (!cmdDocs.is<JsonArray>()) {
+        Serial.println("sendSequenceForm: commands.json is not a JsonArray");
+      } else {
+        JsonArray arr = cmdDocs.as<JsonArray>();
+        // Extract just the names into a String vector
+        for (size_t i = 0; i < arr.size(); i++) {
+          JsonObject cmd = arr[i];
+          String name = cmd["name"] | "";
+          cmdNames.push_back(name);
+        }
+        Serial.print("sendSequenceForm: extracted ");
+        Serial.print(cmdNames.size());
+        Serial.println(" command names");
+        // cmdDocs goes out of scope here, freeing memory
+      }
+    }
+  }
+
+  // Load existing sequence if editing
+  DynamicJsonDocument seqDocs(8192);
+  JsonObject seqObj;
+  if (editId > 0 && LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+    File f = LittleFS.open("/sequences.json","r");
+    if (f) {
+      DeserializationError err = deserializeJson(seqDocs, f);
+      f.close();
+      if (!err && seqDocs.is<JsonArray>()) {
+        JsonArray arr = seqDocs.as<JsonArray>();
+        int idx = editId - 1;
+        if (idx >= 0 && idx < static_cast<int>(arr.size())) {
+          seqObj = arr[idx];
+        }
+      }
+    }
+  }
+
+  String name = seqObj["name"] | "";
+  String trigger = seqObj["trigger"] | "startup";
+  String triggerParam = "";
+  if (seqObj.containsKey("trigger_cmd_index")) {
+    triggerParam = String(seqObj["trigger_cmd_index"] | -1);
+  } else if (seqObj.containsKey("trigger_time")) {
+    triggerParam = String(seqObj["trigger_time"] | "");
+  } else if (seqObj.containsKey("trigger_period")) {
+    triggerParam = String(seqObj["trigger_period"] | 0);
+  }
+
+  server->sendContent_P("<form method='POST' action='/savesequence'>");
+  if (editId > 0) {
+    server->sendContent((String("<input type='hidden' name='original_id' value='") + String(editId) + "'>").c_str());
+  }
+  server->sendContent_P("<div class='form-group'><label>Sequence Name:</label>");
+  server->sendContent((String("<input type='text' class='form-control' name='name' value='") + name + "' required></div>").c_str());
+
+  // Trigger type
+  server->sendContent_P("<div class='form-group'><label>Trigger Type:</label>");
+  server->sendContent_P("<select class='form-control' name='trigger' id='triggerSelect' onchange='updateTriggerParams()'>");
+  server->sendContent_P("<option value='startup'");
+  if (trigger == "startup") server->sendContent_P(" selected");
+  server->sendContent_P(">Startup (Powerup)</option>");
+  server->sendContent_P("<option value='on_receive'");
+  if (trigger == "on_receive") server->sendContent_P(" selected");
+  server->sendContent_P(">Receive IR Command</option>");
+  server->sendContent_P("<option value='on_transmit'");
+  if (trigger == "on_transmit") server->sendContent_P(" selected");
+  server->sendContent_P(">Transmit IR Command</option>");
+  server->sendContent_P("<option value='time_of_day'");
+  if (trigger == "time_of_day") server->sendContent_P(" selected");
+  server->sendContent_P(">Time of Day</option>");
+  server->sendContent_P("<option value='periodical'");
+  if (trigger == "periodical") server->sendContent_P(" selected");
+  server->sendContent_P(">Periodical</option>");
+  server->sendContent_P("</select></div>");
+
+  // Trigger parameter area
+  server->sendContent_P("<div class='form-group' id='triggerParamGroup' style='display:none;'>");
+  server->sendContent_P("<label id='triggerParamLabel'>Trigger Parameter:</label>");
+  // Command dropdown for on_receive/on_transmit
+  server->sendContent_P("<select class='form-control' name='trigger_cmd_index' id='triggerCmdSelect' style='display:none;'>");
+  server->sendContent_P("<option value='-1'>Select Command</option>");
+  for (size_t i = 0; i < cmdNames.size(); i++) {
+    String cmdName = cmdNames[i];
+    server->sendContent((String("<option value='") + String(i) + "'").c_str());
+    if (triggerParam == String(i)) server->sendContent_P(" selected");
+    server->sendContent((String(">") + cmdName + "</option>").c_str());
+  }
+  server->sendContent_P("</select>");
+  // Time input for time_of_day
+  server->sendContent_P("<input type='time' class='form-control' name='trigger_time' id='triggerTimeInput' style='display:none;'");
+  if (trigger == "time_of_day" && triggerParam.length() > 0) {
+    server->sendContent((String(" value='") + triggerParam + "'").c_str());
+  }
+  server->sendContent_P(">");
+  // Period input for periodical
+  server->sendContent_P("<input type='number' class='form-control' name='trigger_period' id='triggerPeriodInput' style='display:none;' min='1' placeholder='Seconds'");
+  if (trigger == "periodical" && triggerParam.length() > 0) {
+    server->sendContent((String(" value='") + triggerParam + "'").c_str());
+  }
+  server->sendContent_P(">");
+  server->sendContent_P("</div>");
+
+  // Elements
+  server->sendContent_P("<div class='form-group'><label>Sequence Elements:</label>");
+  server->sendContent_P("<div id='elementsContainer'>");
+
+  bool hasElements = seqObj.containsKey("elements") && seqObj["elements"].is<JsonArray>() &&
+                     seqObj["elements"].as<JsonArray>().size() > 0;
+
+  if (hasElements) {
+    JsonArray elements = seqObj["elements"].as<JsonArray>();
+    for (size_t i = 0; i < elements.size(); i++) {
+      JsonObject el = elements[i];
+      String action = el["action"] | "transmit";
+      int value = el["value"] | 1;
+      int cmdIdx = el["cmd_index"] | -1;
+
+      server->sendContent_P("<div class='element-row' style='margin-bottom:10px; padding:10px; border:1px solid #ddd;'>");
+      server->sendContent_P("<select class='form-control' name='element_action[]' style='display:inline-block; width:200px;' onchange='updateElement(this)'>");
+      server->sendContent_P("<option value='wait'");
+      if (action == "wait") server->sendContent_P(" selected");
+      server->sendContent_P(">Wait (seconds)</option>");
+      server->sendContent_P("<option value='transmit'");
+      if (action == "transmit") server->sendContent_P(" selected");
+      server->sendContent_P(">Transmit Command</option>");
+      server->sendContent_P("<option value='wait_for_receive'");
+      if (action == "wait_for_receive") server->sendContent_P(" selected");
+      server->sendContent_P(">Wait for Receive</option>");
+      server->sendContent_P("<option value='stop'");
+      if (action == "stop") server->sendContent_P(" selected");
+      server->sendContent_P(">Stop</option>");
+      server->sendContent_P("</select>");
+
+      server->sendContent_P("<input type='number' class='form-control' name='element_value[]' style='display:inline-block; width:150px; margin-left:10px;' min='1' placeholder='Seconds'");
+      if (action == "wait") {
+        server->sendContent((String(" value='") + String(value) + "'").c_str());
+      } else {
+        server->sendContent_P(" style='display:none;'");
+      }
+      server->sendContent_P(">");
+
+      server->sendContent_P("<select class='form-control' name='element_cmd_index[]' style='display:inline-block; width:200px; margin-left:10px;'");
+      if (action != "transmit" && action != "wait_for_receive") {
+        server->sendContent_P(" style='display:none;'");
+      }
+      server->sendContent_P(">");
+      server->sendContent_P("<option value='-1'>Select Command</option>");
+      for (size_t j = 0; j < cmdNames.size(); j++) {
+        String cmdName = cmdNames[j];
+        server->sendContent((String("<option value='") + String(j) + "'").c_str());
+        if (cmdIdx == static_cast<int>(j)) server->sendContent_P(" selected");
+        server->sendContent((String(">") + cmdName + "</option>").c_str());
+      }
+      server->sendContent_P("</select>");
+
+      server->sendContent_P("<button type='button' class='btn btn-danger btn-sm' onclick='this.parentElement.remove()' style='margin-left:10px;'>Remove</button>");
+      server->sendContent_P("</div>");
+    }
+  } else {
+    // Render a single default element row
+    String action = "transmit";
+    int value = 1;
+    int cmdIdx = -1;
+
+    server->sendContent_P("<div class='element-row' style='margin-bottom:10px; padding:10px; border:1px solid #ddd;'>");
+    server->sendContent_P("<select class='form-control' name='element_action[]' style='display:inline-block; width:200px;' onchange='updateElement(this)'>");
+    server->sendContent_P("<option value='wait'");
+    server->sendContent_P(">Wait (seconds)</option>");
+    server->sendContent_P("<option value='transmit' selected>Transmit Command</option>");
+    server->sendContent_P("<option value='wait_for_receive'>Wait for Receive</option>");
+    server->sendContent_P("<option value='stop'>Stop</option>");
+    server->sendContent_P("</select>");
+
+    server->sendContent_P("<input type='number' class='form-control' name='element_value[]' style='display:inline-block; width:150px; margin-left:10px; display:none;' min='1' placeholder='Seconds'>");
+
+    server->sendContent_P("<select class='form-control' name='element_cmd_index[]' style='display:inline-block; width:200px; margin-left:10px;'>");
+    server->sendContent_P("<option value='-1'>Select Command</option>");
+    for (size_t j = 0; j < cmdNames.size(); j++) {
+      String cmdName = cmdNames[j];
+      server->sendContent((String("<option value='") + String(j) + "'").c_str());
+      server->sendContent((String(">") + cmdName + "</option>").c_str());
+    }
+    server->sendContent_P("</select>");
+
+    server->sendContent_P("<button type='button' class='btn btn-danger btn-sm' onclick='this.parentElement.remove()' style='margin-left:10px;'>Remove</button>");
+    server->sendContent_P("</div>");
+  }
+
+  server->sendContent_P("</div>");
+  server->sendContent_P("<button type='button' class='btn btn-default' onclick='addElement()'>Add Element</button>");
+  server->sendContent_P("</div>");
+
+  server->sendContent_P("<button type='submit' class='btn btn-primary'>Save Sequence</button> ");
+  server->sendContent_P("<a href='/sequences' class='btn btn-default'>Cancel</a>");
+  server->sendContent_P("</form>");
+
+  // JavaScript
+  server->sendContent_P("<script>");
+  server->sendContent_P("function updateTriggerParams(){var t=document.getElementById('triggerSelect').value;");
+  server->sendContent_P("var g=document.getElementById('triggerParamGroup');");
+  server->sendContent_P("var cs=document.getElementById('triggerCmdSelect');");
+  server->sendContent_P("var ti=document.getElementById('triggerTimeInput');");
+  server->sendContent_P("var pi=document.getElementById('triggerPeriodInput');");
+  server->sendContent_P("var l=document.getElementById('triggerParamLabel');");
+  server->sendContent_P("cs.style.display='none';ti.style.display='none';pi.style.display='none';");
+  server->sendContent_P("if(t=='on_receive'||t=='on_transmit'){g.style.display='block';l.innerHTML='Command:';cs.style.display='block';}");
+  server->sendContent_P("else if(t=='time_of_day'){g.style.display='block';l.innerHTML='Time:';ti.style.display='block';}");
+  server->sendContent_P("else if(t=='periodical'){g.style.display='block';l.innerHTML='Every (seconds):';pi.style.display='block';}");
+  server->sendContent_P("else{g.style.display='none';}}");
+  server->sendContent_P("function addElement(){");
+  server->sendContent_P("  var c=document.getElementById('elementsContainer');");
+  server->sendContent_P("  var tpl=c.querySelector('.element-row');");
+  server->sendContent_P("  var d;");
+  server->sendContent_P("  if(tpl){d=tpl.cloneNode(true);}else{d=document.createElement('div');d.className='element-row';}");
+  server->sendContent_P("  var sel=d.querySelector('select[name=\"element_action[]\"]');");
+  server->sendContent_P("  var val=d.querySelector('input[name=\"element_value[]\"]');");
+  server->sendContent_P("  var cmd=d.querySelector('select[name=\"element_cmd_index[]\"]');");
+  server->sendContent_P("  if(sel){sel.value='transmit';}");
+  server->sendContent_P("  if(val){val.value='1';val.style.display='none';}");
+  server->sendContent_P("  if(cmd){cmd.value='-1';cmd.style.display='inline-block';}");
+  server->sendContent_P("  c.appendChild(d);}");
+  server->sendContent_P("function updateElement(s){var r=s.parentElement;var v=r.querySelector('input[type=\"number\"]');var c=r.querySelector('select[name=\"element_cmd_index[]\"]');if(s.value=='wait'){v.style.display='inline-block';c.style.display='none';}else if(s.value=='transmit'||s.value=='wait_for_receive'){v.style.display='none';c.style.display='inline-block';}else{v.style.display='none';c.style.display='none';}}");
+  server->sendContent_P("updateTriggerParams();");
+  server->sendContent_P("</script>");
+
+  sendFooter();
+}
 
 //+=============================================================================
 // Valid user_id formatting
@@ -937,7 +1199,6 @@ void setup() {
             String name = v["name"] | "";
             String enc = v["encoding"] | "";
             server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + enc + "</td><td>" +
-                                String("<a class='btn btn-default' href='/received?id=") + String(i+1) + "'>View</a> " +
                                 String("<a class='btn btn-primary' href='/editcommand?id=") + String(i+1) + "'>Edit</a> " +
                                 String("<a class='btn btn-danger' href='/deletecommand?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this command?\"") + ")'>Delete</a>" +
                                 String("</td></tr>" ) ).c_str());
@@ -1140,9 +1401,17 @@ void setup() {
   server->on("/sequences", []() {
     Serial.println("Connection received endpoint '/sequences'");
     if (!securityCheck(server, user_id)) return;
+    // If adding or editing, show the sequence form
+    if (server->hasArg("add") || server->hasArg("edit")) {
+      int editId = server->hasArg("edit") ? server->arg("edit").toInt() : 0;
+      sendSequenceForm(editId);
+      return;
+    }
+
     DynamicJsonDocument docs(8192);
     sendHeader(200);
     server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Sequences</h2>");
+    server->sendContent_P("<a class='btn btn-primary' href='/sequences?add=1'>Add New Sequence</a><br/><br/>");
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json","r");
       if (f) {
@@ -1176,62 +1445,150 @@ void setup() {
     if (!securityCheck(server, user_id)) return;
     String name = server->arg("name");
     String trigger = server->arg("trigger");
-    int trigger_cmd_index = server->hasArg("trigger_cmd_index") ? server->arg("trigger_cmd_index").toInt() : -1;
-    int cmd_index = server->hasArg("cmd_index") ? server->arg("cmd_index").toInt() : 0;
     int original_id = server->hasArg("original_id") ? server->arg("original_id").toInt() : 0;
-    bool confirm = server->hasArg("confirm") && server->arg("confirm") == "1";
 
     DynamicJsonDocument docs(8192);
-    JsonArray arr;
+    JsonArray arr = docs.to<JsonArray>();
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json","r");
-      if (f) { size_t size = f.size(); std::unique_ptr<char[]> buf(new char[size]); f.readBytes(buf.get(), size); DeserializationError err = deserializeJson(docs, buf.get()); f.close(); if (!err && docs.is<JsonArray>()) arr = docs.as<JsonArray>(); }
-    }
-    if (!arr) arr = docs.createNestedArray();
-
-    if (name.length() == 0) name = String("seq_") + String(arr.size()+1);
-    if (trigger != "on_receive") trigger_cmd_index = -1;
-
-    int foundByName = -1;
-    for (int i=0;i<(int)arr.size();i++) if (String(arr[i]["name"]|"") == name) { foundByName = i; break; }
-    int orig_idx = (original_id>0)?(original_id-1):-1;
-
-    if (orig_idx>=0 && orig_idx < (int)arr.size()) {
-      // editing
-      if (name == String(arr[orig_idx]["name"]|"")) {
-        JsonObject seq = arr[orig_idx]; seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; seq.remove("elements"); JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index;
-        if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
-        server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+      if (f) {
+        DeserializationError err = deserializeJson(docs, f);
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          arr = docs.as<JsonArray>();
+        } else {
+          docs.clear();
+          arr = docs.to<JsonArray>();
+        }
       }
-      if (foundByName>=0 && foundByName != orig_idx && !confirm) {
-        // ask for overwrite
-        sendHeader(200); server->sendContent((String("<div class='row'><div class='col-md-12'><h3>Confirm overwrite</h3><p>Sequence '") + name + "' exists. Overwrite?</p>").c_str());
-        server->sendContent((String("<form method='POST' action='/savesequence'><input type='hidden' name='name' value='") + name + "'/><input type='hidden' name='trigger' value='" + trigger + "'/><input type='hidden' name='cmd_index' value='" + String(cmd_index) + "'/><input type='hidden' name='original_id' value='" + String(original_id) + "'/><input type='hidden' name='confirm' value='1'/><button class='btn btn-danger' type='submit'>Overwrite</button> <a class='btn btn-default' href='/sequences'>Cancel</a></form></div></div>").c_str()); sendFooter(); return;
+    }
+
+    if (name.length() == 0) {
+      name = String("seq_") + String(arr.size() + 1);
+    }
+
+    // Find existing by index or name
+    int foundIdx = -1;
+    if (original_id > 0) {
+      int idx = original_id - 1;
+      if (idx >= 0 && idx < static_cast<int>(arr.size())) {
+        foundIdx = idx;
       }
-      // otherwise append new
-      JsonObject seq = arr.createNestedObject(); seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+    } else {
+      for (int i = 0; i < (int)arr.size(); i++) {
+        String existingName = arr[i]["name"] | "";
+        if (existingName == name) { foundIdx = i; break; }
+      }
     }
 
-    if (foundByName>=0 && !confirm) { sendHeader(200); server->sendContent((String("<div class='row'><div class='col-md-12'><h3>Confirm overwrite</h3><p>Sequence '") + name + "' exists. Overwrite?</p><form method='POST' action='/savesequence'><input type='hidden' name='name' value='" + name + "'/><input type='hidden' name='trigger' value='" + trigger + "'/><input type='hidden' name='cmd_index' value='" + String(cmd_index) + "'/><input type='hidden' name='confirm' value='1'/><button class='btn btn-danger' type='submit'>Overwrite</button> <a class='btn btn-default' href='/sequences'>Cancel</a></form></div></div>").c_str()); sendFooter(); return; }
-
-    if (foundByName>=0) {
-      JsonObject seq = arr[foundByName]; seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; seq.remove("elements"); JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return; }
-
-    // append
-    {
-      JsonObject seq = arr.createNestedObject(); seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
-      server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+    JsonObject seq;
+    if (foundIdx >= 0) {
+      seq = arr[foundIdx];
+      seq.clear();
+    } else {
+      seq = arr.createNestedObject();
     }
+
+    seq["name"] = name;
+    seq["trigger"] = trigger;
+
+    // Trigger parameters
+    seq.remove("trigger_cmd_index");
+    seq.remove("trigger_time");
+    seq.remove("trigger_period");
+
+    if (trigger == "on_receive" || trigger == "on_transmit") {
+      int trigger_cmd_index = server->hasArg("trigger_cmd_index") ? server->arg("trigger_cmd_index").toInt() : -1;
+      seq["trigger_cmd_index"] = trigger_cmd_index;
+    } else if (trigger == "time_of_day") {
+      String trigger_time = server->arg("trigger_time");
+      seq["trigger_time"] = trigger_time;
+    } else if (trigger == "periodical") {
+      int trigger_period = server->hasArg("trigger_period") ? server->arg("trigger_period").toInt() : 0;
+      seq["trigger_period"] = trigger_period;
+    }
+
+    // Elements: collect arrays in order
+    String actions[10];
+    String values[10];
+    String cmdIndices[10];
+    int actionCount = 0, valueCount = 0, cmdIndexCount = 0;
+    int argCount = server->args();
+    for (int i = 0; i < argCount; i++) {
+      String argName = server->argName(i);
+      if (argName == "element_action[]" && actionCount < 10) {
+        actions[actionCount++] = server->arg(i);
+      } else if (argName == "element_value[]" && valueCount < 10) {
+        values[valueCount++] = server->arg(i);
+      } else if (argName == "element_cmd_index[]" && cmdIndexCount < 10) {
+        cmdIndices[cmdIndexCount++] = server->arg(i);
+      }
+    }
+
+    seq.remove("elements");
+    JsonArray elems = seq.createNestedArray("elements");
+    for (int i = 0; i < actionCount; i++) {
+      JsonObject el = elems.createNestedObject();
+      String action = actions[i];
+      el["action"] = action;
+      if (action == "wait") {
+        int v = (i < valueCount && values[i].length() > 0) ? values[i].toInt() : 1;
+        el["value"] = v;
+      } else if (action == "transmit" || action == "wait_for_receive") {
+        int ci = (i < cmdIndexCount && cmdIndices[i].length() > 0) ? cmdIndices[i].toInt() : -1;
+        el["cmd_index"] = ci;
+      }
+    }
+
+    if (LittleFS.begin()) {
+      File wf = LittleFS.open("/sequences.json","w");
+      if (wf) { serializeJson(docs,wf); wf.close(); }
+    }
+    server->sendHeader("Location","/sequences");
+    server->send(303,"text/plain","");
   });
 
   server->on("/deletesequence", []() {
     Serial.println("Connection received endpoint '/deletesequence'");
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt(); if (id<=0) { sendHomePage("Invalid id","Error",3); return; }
-    DynamicJsonDocument docs(4096); bool changed=false;
-    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) { File f = LittleFS.open("/sequences.json","r"); if (f) { size_t size = f.size(); std::unique_ptr<char[]> buf(new char[size]); f.readBytes(buf.get(), size); DeserializationError err = deserializeJson(docs, buf.get()); f.close(); if (!err && docs.is<JsonArray>()) { JsonArray arr = docs.as<JsonArray>(); int idx = id-1; if (idx>=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed=true; } } } }
+    DynamicJsonDocument docs(8192); bool changed=false;
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+      File f = LittleFS.open("/sequences.json","r");
+      if (f) {
+        DeserializationError err = deserializeJson(docs, f);
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          int idx = id-1;
+          if (idx>=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed=true; }
+        }
+      }
+    }
     if (changed && LittleFS.begin()) { JsonArray narr = docs.as<JsonArray>(); if (narr.size()==0) { if (LittleFS.exists("/sequences.json")) LittleFS.remove("/sequences.json"); } else { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } }
     if (changed) { server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); } else sendHomePage("Sequence not found","Alert",2);
+  });
+
+  // Optional: dump sequences.json for debugging
+  server->on("/dumpsequences", []() {
+    Serial.println("Connection received endpoint '/dumpsequences'");
+    if (!securityCheck(server, user_id)) return;
+    if (!LittleFS.begin()) {
+      server->send(500, "text/plain", "LittleFS.begin() failed");
+      return;
+    }
+    if (!LittleFS.exists("/sequences.json")) {
+      server->send(200, "text/plain", "sequences.json does not exist");
+      return;
+    }
+    File f = LittleFS.open("/sequences.json","r");
+    if (!f) {
+      server->send(500, "text/plain", "Failed to open sequences.json");
+      return;
+    }
+    String content = f.readString();
+    f.close();
+    server->send(200, "application/json", content);
   });
 
   server->on("/runsequence", []() {
@@ -1240,19 +1597,16 @@ void setup() {
     int id = server->arg("id").toInt();
     if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
 
-    DynamicJsonDocument sdocs(4096);
+    DynamicJsonDocument sdocs(8192);
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json", "r");
       if (f) {
-        size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(sdocs, buf.get());
+        DeserializationError err = deserializeJson(sdocs, f);
         f.close();
         if (!err && sdocs.is<JsonArray>()) {
           JsonArray arr = sdocs.as<JsonArray>();
           int idx = id - 1;
-          if (idx >= 0 && idx < arr.size()) {
+          if (idx >= 0 && idx < static_cast<int>(arr.size())) {
             JsonObject seq = arr[idx];
             String sname = seq["name"] | "";
             Serial.println(String("Running sequence '") + sname + "'");
