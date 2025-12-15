@@ -1127,6 +1127,7 @@ void setup() {
 
       int rdelay = (server->hasArg("rdelay")) ? server->arg("rdelay").toInt() : 1000;
       int pulse = (server->hasArg("pulse")) ? server->arg("pulse").toInt() : 1;
+      int pdelay = (server->hasArg("pdelay")) ? server->arg("pdelay").toInt() : 100;
       int repeat = (server->hasArg("repeat")) ? server->arg("repeat").toInt() : 1;
       int out = (server->hasArg("out")) ? server->arg("out").toInt() : 1;
       if (server->hasArg("code")) {
@@ -1145,7 +1146,7 @@ void setup() {
       if (type == "roku") {
         rokuCommand(ip, data, repeat, rdelay);
       } else {
-        irblast(type, data, len, rdelay, pulse, repeat, address, pickIRsend(out));
+        irblast(type, data, len, rdelay, pulse, pdelay, repeat, address, pickIRsend(out));
       }
 
       if (!simple) {
@@ -1640,7 +1641,7 @@ void setup() {
                           String address = cmd["address"] | "0x0";
                           long addr = strtoul(address.c_str(), 0, 0);
                           Serial.println(String("Transmitting saved command '") + cname + "' (index " + String(cmd_idx) + ") as part of sequence '" + sname + "'");
-                          irblast(encoding, data, length, 1000, 1, 1, addr, pickIRsend(1));
+                          irblast(encoding, data, length, 1000, 1, 100, 1, addr, pickIRsend(1));
                           sendHomePage("Sequence run (first element executed)", "Running", 1);
                           return;
                         }
@@ -1753,6 +1754,7 @@ String processJson(DynamicJsonDocument& root, int out) {
     String ip = root[x]["ip"];
     int rdelay = root[x]["rdelay"];
     int pulse = root[x]["pulse"];
+    int pdelay = root[x]["pdelay"];
     int repeat = root[x]["repeat"];
     int xout = root[x]["out"];
     if (xout == 0) {
@@ -1763,6 +1765,7 @@ String processJson(DynamicJsonDocument& root, int out) {
     if (pulse <= 0) pulse = 1; // Make sure pulse isn't 0
     if (repeat <= 0) repeat = 1; // Make sure repeat isn't 0
     if (rdelay <= 0) rdelay = 1000; // Default rdelay
+    if (pdelay <= 0) pdelay = 100; // Default pdelay (delay between pulses)
     if (duty <= 0) duty = 50; // Default duty
 
     // Handle device state limitations on a per JSON object basis
@@ -1793,10 +1796,10 @@ String processJson(DynamicJsonDocument& root, int out) {
       JsonArray raw = root[x]["data"]; // Array of unsigned int values for the raw signal
       int khz = root[x]["khz"];
       if (khz <= 0) khz = 38; // Default to 38khz if not set
-      rawblast(raw, khz, rdelay, pulse, repeat, pickIRsend(xout),duty);
+      rawblast(raw, khz, rdelay, pulse, pdelay, repeat, pickIRsend(xout),duty);
     } else if (type == "pronto") {
       JsonArray pdata = root[x]["data"]; // Array of values for pronto
-      pronto(pdata, rdelay, pulse, repeat, pickIRsend(xout));
+      pronto(pdata, rdelay, pulse, pdelay, repeat, pickIRsend(xout));
     } else if (type == "roku") {
       String data = root[x]["data"];
       rokuCommand(ip, data, repeat, rdelay);
@@ -1805,7 +1808,7 @@ String processJson(DynamicJsonDocument& root, int out) {
       String addressString = root[x]["address"];
       long address = strtoul(addressString.c_str(), 0, 0);
       int len = root[x]["length"];
-      irblast(type, data, len, rdelay, pulse, repeat, address, pickIRsend(xout));
+      irblast(type, data, len, rdelay, pulse, pdelay, repeat, address, pickIRsend(xout));
     }
   }
   return message;
@@ -2607,7 +2610,7 @@ String bin2hex(const uint8_t* bin, const int length) {
 //+=============================================================================
 // Send IR codes to variety of sources
 //
-void irblast(String type, String dataStr, unsigned int len, int rdelay, int pulse, int repeat, long address, IRsend irsend) {
+void irblast(String type, String dataStr, unsigned int len, int rdelay, int pulse, int pdelay, int repeat, long address, IRsend irsend) {
   Serial.println("Blasting off");
   type.toLowerCase();
   decode_type_t type_t = strToDecodeType(type.c_str());
@@ -2633,7 +2636,7 @@ void irblast(String type, String dataStr, unsigned int len, int rdelay, int puls
       break;
     case UNKNOWN:
       if (type == "roomba") {
-        roomba_send(atoi(dataStr.c_str()), pulse, irsend);
+        roomba_send(atoi(dataStr.c_str()), pulse, pdelay, irsend);
       }
       break;
     default:
@@ -2667,20 +2670,24 @@ void irblast(String type, String dataStr, unsigned int len, int rdelay, int puls
   resetReceive();
 }
 
-void pronto(JsonArray &pronto, int rdelay, int pulse, int repeat, IRsend irsend) {
+void pronto(JsonArray &pronto, int rdelay, int pulse, int pdelay, int repeat, IRsend irsend) {
   Serial.println("Pronto transmit");
   holdReceive = true;
   Serial.println("Blocking incoming IR signals");
   int psize = pronto.size();
   // Repeat Loop
   for (int r = 0; r < repeat; r++) {
-    Serial.println("Sending pronto code");
-    uint16_t output[psize];
-    for (int d = 0; d < psize; d++) {
-      String phexp = pronto[d];
-      output[d] = strtoul(phexp.c_str(), 0, 0);
+    // Pulse Loop - repeat the signal pulse times
+    for (int p = 0; p < pulse; p++) {
+      Serial.println("Sending pronto code");
+      uint16_t output[psize];
+      for (int d = 0; d < psize; d++) {
+        String phexp = pronto[d];
+        output[d] = strtoul(phexp.c_str(), 0, 0);
+      }
+      irsend.sendPronto(output, psize, 1); // Use 1 for library pulse parameter, we handle repetition ourselves
+      if (p + 1 < pulse) delay(pdelay); // Delay between pulses
     }
-    irsend.sendPronto(output, psize, pulse);
     if (r + 1 < repeat) delay(rdelay);
   }
   Serial.println("Transmission complete");
@@ -2702,7 +2709,7 @@ void pronto(JsonArray &pronto, int rdelay, int pulse, int repeat, IRsend irsend)
   resetReceive();
 }
 
-void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int repeat, IRsend irsend,int duty) {
+void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int pdelay, int repeat, IRsend irsend,int duty) {
   Serial.println("Raw transmit");
   holdReceive = true;
   Serial.println("Blocking incoming IR signals");
@@ -2718,7 +2725,7 @@ void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int repeat, IRsend
         else       irsend.mark(val);
       }
       irsend.space(0);
-      if (p + 1 < pulse) delay(100); // Delay between pulses
+      if (p + 1 < pulse) delay(pdelay); // Delay between pulses
     }
     if (r + 1 < repeat) delay(rdelay);
   }
@@ -2743,7 +2750,7 @@ void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int repeat, IRsend
 }
 
 
-void roomba_send(int code, int pulse, IRsend irsend)
+void roomba_send(int code, int pulse, int pdelay, IRsend irsend)
 {
   Serial.print("Sending Roomba code ");
   Serial.println(code);
@@ -2775,7 +2782,7 @@ void roomba_send(int code, int pulse, IRsend irsend)
   // Pulse Loop - repeat the command pulse times
   for (int p = 0; p < pulse; p++) {
     irsend.sendRaw(raw, len, hz);
-    if (p + 1 < pulse) delay(100); // Delay between pulses
+    if (p + 1 < pulse) delay(pdelay); // Delay between pulses
   }
   resetReceive();
 }

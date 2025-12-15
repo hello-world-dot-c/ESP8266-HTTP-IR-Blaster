@@ -110,6 +110,7 @@ Parameters
 - `code` - IR code such as `A90:SONY:12`
 - `address` - (optional) Additional address data for NEC codes. Hex format
 - `pulse` - (optional) Repeat a signal rapidly. Default `1`
+- `pdelay` - (optional) Delay between pulses in milliseconds. Default `100`
 - `repeat` - (optional) Number of times to send the signal. Default `1`. Useful for emulating multiple button presses for functions like large volume adjustments or sleep timer
 - `rdelay` - (optional) Delay between repeats in milliseconds. Default `1000`
 - `out` - (optional) Set which IRsend present to transmit over. Default `1`. Choose between `1-4`. Corresponding output pins set in the blueprint. Useful for a single ESP8266 that needs multiple LEDs pointed in different directions to trigger different devices
@@ -128,6 +129,7 @@ Parameters
 - `type` - Type of signal transmitted. Example `"SONY"`, `"RAW"`, `"Delay"` or `"Roomba"` (and many others)
 - `length` - (conditional) Bit length, example `12`. *Parameter does not need to be specified for RAW or Roomba signals*
 - `pulse` - (optional) Repeat a signal rapidly. Default `1`
+- `pdelay` - (optional) Delay between pulses in milliseconds. Default `100`
 - `repeat` - (optional) Number of times to send the signal. Default `1`. *Useful for emulating multiple button presses for functions like large volume adjustments or sleep timer*
 - `rdelay` - (optional) Delay between repeats in milliseconds. Default `1000`
 - `khz` - (conditional) Transmission frequency in kilohertz. Default `38`. *Only required when transmitting RAW signal*
