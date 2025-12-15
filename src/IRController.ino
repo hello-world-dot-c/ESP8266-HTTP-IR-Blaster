@@ -347,16 +347,21 @@ void sendSequenceForm(int editId) {
       server->sendContent_P(">Stop</option>");
       server->sendContent_P("</select>");
 
-      server->sendContent_P("<input type='number' class='form-control' name='element_value[]' style='display:inline-block; width:150px; margin-left:10px;' min='1' placeholder='Seconds'");
+      // Number input - show only for "wait" action
+      server->sendContent_P("<input type='number' class='form-control' name='element_value[]' min='1' placeholder='Seconds'");
       if (action == "wait") {
+        server->sendContent_P(" style='display:inline-block; width:150px; margin-left:10px;'");
         server->sendContent((String(" value='") + String(value) + "'").c_str());
       } else {
         server->sendContent_P(" style='display:none;'");
       }
       server->sendContent_P(">");
 
-      server->sendContent_P("<select class='form-control' name='element_cmd_index[]' style='display:inline-block; width:200px; margin-left:10px;'");
-      if (action != "transmit" && action != "wait_for_receive") {
+      // Command select - show only for "transmit" or "wait_for_receive" actions
+      server->sendContent_P("<select class='form-control' name='element_cmd_index[]'");
+      if (action == "transmit" || action == "wait_for_receive") {
+        server->sendContent_P(" style='display:inline-block; width:200px; margin-left:10px;'");
+      } else {
         server->sendContent_P(" style='display:none;'");
       }
       server->sendContent_P(">");
@@ -387,8 +392,10 @@ void sendSequenceForm(int editId) {
     server->sendContent_P("<option value='stop'>Stop</option>");
     server->sendContent_P("</select>");
 
-    server->sendContent_P("<input type='number' class='form-control' name='element_value[]' style='display:inline-block; width:150px; margin-left:10px; display:none;' min='1' placeholder='Seconds'>");
+    // Number input - hidden by default since action is "transmit"
+    server->sendContent_P("<input type='number' class='form-control' name='element_value[]' style='display:none;' min='1' placeholder='Seconds'>");
 
+    // Command select - shown by default since action is "transmit"
     server->sendContent_P("<select class='form-control' name='element_cmd_index[]' style='display:inline-block; width:200px; margin-left:10px;'>");
     server->sendContent_P("<option value='-1'>Select Command</option>");
     for (size_t j = 0; j < cmdNames.size(); j++) {
@@ -435,7 +442,7 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("  if(val){val.value='1';val.style.display='none';}");
   server->sendContent_P("  if(cmd){cmd.value='-1';cmd.style.display='inline-block';}");
   server->sendContent_P("  c.appendChild(d);}");
-  server->sendContent_P("function updateElement(s){var r=s.parentElement;var v=r.querySelector('input[type=\"number\"]');var c=r.querySelector('select[name=\"element_cmd_index[]\"]');if(s.value=='wait'){v.style.display='inline-block';c.style.display='none';}else if(s.value=='transmit'||s.value=='wait_for_receive'){v.style.display='none';c.style.display='inline-block';}else{v.style.display='none';c.style.display='none';}}");
+  server->sendContent_P("function updateElement(s){var r=s.parentElement;var v=r.querySelector('input[type=\"number\"]');var c=r.querySelector('select[name=\"element_cmd_index[]\"]');if(s.value=='wait'){v.style.cssText='display:inline-block; width:150px; margin-left:10px;';c.style.display='none';}else if(s.value=='transmit'||s.value=='wait_for_receive'){v.style.display='none';c.style.cssText='display:inline-block; width:200px; margin-left:10px;';}else{v.style.display='none';c.style.display='none';}}");
   server->sendContent_P("updateTriggerParams();");
   server->sendContent_P("</script>");
 
