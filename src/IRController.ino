@@ -91,10 +91,10 @@ const char mqttSub[] = "cmnd";
 const char mqttPub[] = "tele";
 
 // Static IP settings
-char static_ip[16];
-char static_gw[16];
-char static_sn[16];
-char static_dns[16];
+char static_ip[16] = "";
+char static_gw[16] = "";
+char static_sn[16] = "";
+char static_dns[16] = "";
 
 Ticker ticker;
 HTTPClient http;
@@ -379,10 +379,6 @@ void sendSequenceForm(int editId) {
     }
   } else {
     // Render a single default element row
-    String action = "transmit";
-    int value = 1;
-    int cmdIdx = -1;
-
     server->sendContent_P("<div class='element-row' style='margin-bottom:10px; padding:10px; border:1px solid #ddd;'>");
     server->sendContent_P("<select class='form-control' name='element_action[]' style='display:inline-block; width:200px;' onchange='updateElement(this)'>");
     server->sendContent_P("<option value='wait'");
@@ -754,7 +750,7 @@ bool setupWifi(bool resetConf) {
           if (json.containsKey("mqtt_host")) strncpy(mqtt_host, json["mqtt_host"], 100);
           if (json.containsKey("mqtt_port_str")) {
             strncpy(mqtt_port_str, json["mqtt_port_str"], 6);
-            port = atoi(json["mqtt_port_str"]);
+            mqtt_port = atoi(json["mqtt_port_str"]);
           }
           if (json.containsKey("mqtt_user")) strncpy(mqtt_user, json["mqtt_user"], 20);
           if (json.containsKey("mqtt_pass")) strncpy(mqtt_pass, json["mqtt_pass"], 20);
@@ -2712,14 +2708,18 @@ void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int repeat, IRsend
   Serial.println("Blocking incoming IR signals");
   // Repeat Loop
   for (int r = 0; r < repeat; r++) {
-    Serial.println("Sending code");
-    irsend.enableIROut(khz,duty);
-    for (unsigned int i = 0; i < raw.size(); i++) {
-      int val = raw[i];
-      if (i & 1) irsend.space(std::max(0, val));
-      else       irsend.mark(val);
+    // Pulse Loop - repeat the signal pulse times
+    for (int p = 0; p < pulse; p++) {
+      Serial.println("Sending code");
+      irsend.enableIROut(khz,duty);
+      for (unsigned int i = 0; i < raw.size(); i++) {
+        int val = raw[i];
+        if (i & 1) irsend.space(std::max(0, val));
+        else       irsend.mark(val);
+      }
+      irsend.space(0);
+      if (p + 1 < pulse) delay(100); // Delay between pulses
     }
-    irsend.space(0);
     if (r + 1 < repeat) delay(rdelay);
   }
 
@@ -2772,7 +2772,11 @@ void roomba_send(int code, int pulse, IRsend irsend)
     arrayposition = arrayposition + 2;
   }
 
-  irsend.sendRaw(raw, len, hz);
+  // Pulse Loop - repeat the command pulse times
+  for (int p = 0; p < pulse; p++) {
+    irsend.sendRaw(raw, len, hz);
+    if (p + 1 < pulse) delay(100); // Delay between pulses
+  }
   resetReceive();
 }
 
