@@ -52,12 +52,12 @@ const uint16_t  pinp1 = 13;                                    // Transmitting p
 
 #if enabledMQTT == 1
 #include <PubSubClient.h>
-#endif
 
 // Declare secure client; whether it's used depends on `disableTLS` and runtime port selection
 WiFiClientSecure secureClient;
 extern WiFiClient client; // defined later
 PubSubClient *mqtt_client = NULL; // allocated in setup based on port (TLS vs plain)
+#endif
 
 // Include SHA256/OTA/MDNS/NTP when either MQTT is disabled or TLS is disabled
 #if !(defined(enabledMQTT) && enabledMQTT == 1 && defined(disableTLS) && disableTLS == 0)
@@ -525,11 +525,6 @@ bool setupWifi(bool resetConf) {
   WiFiManagerParameter custom_port("port_str", "Webserver port", port_str, 6);
   wifiManager.addParameter(&custom_port);
 
-  wifiManager.setShowStaticFields(true);
-  wifiManager.setShowDnsFields(true);
-  wifiManager.setShowInfoErase(true);
-  wifiManager.setShowInfoUpdate(true);
-
   if (resetConf) {
     eraseDeviceStates();
     Serial.println("Reset triggered, launching in AP mode");
@@ -541,7 +536,8 @@ bool setupWifi(bool resetConf) {
     ssn.fromString(static_sn);
     dns.fromString(static_dns);
     Serial.println("Setting static WiFi data from config");
-    wifiManager.setSTAStaticIPConfig(sip, sgw, ssn, dns);
+    // WiFiManager 0.16.0 only supports 3-arg static IP config (no DNS)
+    wifiManager.setSTAStaticIPConfig(sip, sgw, ssn);
   }
 
   // fetches ssid and pass and tries to connect
@@ -915,6 +911,395 @@ void setup() {
         sendHomePage("Code does not exist", "Alert", 2, 404); // 404
       }
     }
+  });
+
+  // ----- Saved Commands endpoints -----
+  server->on("/commands", []() {
+    Serial.println("Connection received endpoint '/commands'");
+    if (!securityCheck(server, user_id)) return;
+    DynamicJsonDocument docs(4096);
+    server->sendHeader("Content-Type", "text/html");
+    sendHeader(200);
+    server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Saved Commands</h2>");
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(docs, buf.get());
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          server->sendContent_P("<table class='table table-striped'><thead><tr><th>#</th><th>Name</th><th>Encoding</th><th>Actions</th></tr></thead><tbody>");
+          JsonArray arr = docs.as<JsonArray>();
+          int i=0;
+          for (JsonVariant v : arr) {
+            String name = v["name"] | "";
+            String enc = v["encoding"] | "";
+            server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + enc + "</td><td>" +
+                                String("<a class='btn btn-default' href='/received?id=") + String(i+1) + "'>View</a> " +
+                                String("<a class='btn btn-primary' href='/editcommand?id=") + String(i+1) + "'>Edit</a> " +
+                                String("<a class='btn btn-danger' href='/deletecommand?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this command?\"") + ")'>Delete</a>" +
+                                String("</td></tr>" ) ).c_str());
+            i++;
+          }
+          server->sendContent_P("</tbody></table>");
+        }
+      }
+    }
+    sendFooter();
+  });
+
+  // Helper endpoints for debugging/maintenance of commands.json
+  server->on("/clearcommands", []() {
+    Serial.println("Connection received endpoint '/clearcommands'");
+    if (!securityCheck(server, user_id)) return;
+    if (!LittleFS.begin()) {
+      server->send(500, "text/plain", "LittleFS.begin() failed");
+      return;
+    }
+    if (LittleFS.exists("/commands.json")) {
+      LittleFS.remove("/commands.json");
+      server->send(200, "text/plain", "commands.json deleted");
+    } else {
+      server->send(200, "text/plain", "commands.json did not exist");
+    }
+  });
+
+  server->on("/dumpcommands", []() {
+    Serial.println("Connection received endpoint '/dumpcommands'");
+    if (!securityCheck(server, user_id)) return;
+    if (!LittleFS.begin()) {
+      server->send(500, "text/plain", "LittleFS.begin() failed");
+      return;
+    }
+    if (!LittleFS.exists("/commands.json")) {
+      server->send(200, "text/plain", "commands.json does not exist");
+      return;
+    }
+    File f = LittleFS.open("/commands.json","r");
+    if (!f) {
+      server->send(500, "text/plain", "Failed to open commands.json");
+      return;
+    }
+    String content = f.readString();
+    f.close();
+    server->send(200, "application/json", content);
+  });
+
+  server->on("/savecommand", []() {
+    Serial.println("Connection received endpoint '/savecommand'");
+    if (!securityCheck(server, user_id)) return;
+    String name = server->arg("name");
+    String data = server->arg("data");
+    String encoding = server->arg("encoding");
+    int length = server->hasArg("length") ? server->arg("length").toInt() : 0;
+    String address = server->arg("address");
+    String raw = server->arg("raw");
+
+    // Use a simple, flat top-level array for commands
+    DynamicJsonDocument docs(4096);
+    JsonArray arr = docs.to<JsonArray>();  // default to empty array
+
+    // Load existing commands if file exists
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        DeserializationError err = deserializeJson(docs, f);
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          arr = docs.as<JsonArray>();
+        } else {
+          docs.clear();
+          arr = docs.to<JsonArray>();
+        }
+      }
+    }
+
+    JsonObject obj = arr.createNestedObject();
+    obj["name"] = name;
+    obj["data"] = data;
+    obj["encoding"] = encoding;
+    obj["length"] = length;
+    obj["address"] = address;
+    obj["raw"] = raw;
+    obj["timestamp"] = (unsigned long)now();
+
+    if (LittleFS.begin()) {
+      File wf = LittleFS.open("/commands.json","w");
+      if (wf) { serializeJson(docs,wf); wf.close(); }
+    }
+    server->sendHeader("Location","/commands"); server->send(303,"text/plain","");
+  });
+
+  server->on("/editcommand", []() {
+    Serial.println("Connection received endpoint '/editcommand'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
+    DynamicJsonDocument docs(4096);
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(docs, buf.get());
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          int idx = id - 1;
+          if (idx >=0 && idx < static_cast<int>(arr.size())) {
+            JsonObject cmd = arr[idx];
+            String name = cmd["name"] | "";
+            String data = cmd["data"] | "";
+            String encoding = cmd["encoding"] | "";
+            int length = cmd["length"] | 0;
+            sendHeader(200);
+            server->sendContent((String("<form method='POST' action='/updatecommand'><input type='hidden' name='id' value='") + String(id) + "'/>").c_str());
+            server->sendContent((String("<div class='form-group'><label>Name</label><input class='form-control' name='name' value='") + name + "'/></div>").c_str());
+            server->sendContent((String("<div class='form-group'><label>Data</label><textarea class='form-control' name='data'>") + data + "</textarea></div>").c_str());
+            server->sendContent((String("<div class='form-group'><label>Encoding</label><input class='form-control' name='encoding' value='") + encoding + "'/></div>").c_str());
+            server->sendContent((String("<div class='form-group'><label>Length</label><input class='form-control' name='length' value='") + String(length) + "'/></div>").c_str());
+            server->sendContent_P("<button class='btn btn-primary' type='submit'>Update</button> <a class='btn btn-default' href='/commands'>Cancel</a></form>");
+            sendFooter();
+            return;
+          }
+        }
+      }
+    }
+    sendHomePage("Command not found","Alert",2);
+  });
+
+  server->on("/updatecommand", []() {
+    Serial.println("Connection received endpoint '/updatecommand'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    String name = server->arg("name");
+    if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
+    DynamicJsonDocument docs(4096);
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(docs, buf.get());
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          int idx = id - 1;
+          if (idx >=0 && idx < static_cast<int>(arr.size())) {
+            JsonObject cmd = arr[idx];
+            if (name.length() > 0) cmd["name"] = name;
+            cmd["data"] = server->arg("data");
+            cmd["encoding"] = server->arg("encoding");
+            cmd["length"] = server->hasArg("length") ? server->arg("length").toInt() : 0;
+            if (LittleFS.begin()) { File wf = LittleFS.open("/commands.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
+            sendHomePage("Command updated","Success",1);
+            return;
+          }
+        }
+      }
+    }
+    sendHomePage("Failed to update command","Alert",2);
+  });
+
+  server->on("/deletecommand", []() {
+    Serial.println("Connection received endpoint '/deletecommand'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
+    DynamicJsonDocument docs(4096);
+    bool changed = false;
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(docs, buf.get());
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          int idx = id - 1;
+          if (idx >=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed = true; }
+        }
+      }
+    }
+    if (changed && LittleFS.begin()) {
+      JsonArray narr = docs.as<JsonArray>();
+      if (narr.size() == 0) { if (LittleFS.exists("/commands.json")) LittleFS.remove("/commands.json"); }
+      else { File wf = LittleFS.open("/commands.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
+    }
+    if (changed) { server->sendHeader("Location","/commands"); server->send(303,"text/plain",""); }
+    else sendHomePage("Command not found","Alert",2);
+  });
+
+  // ----- Sequences endpoints -----
+  server->on("/sequences", []() {
+    Serial.println("Connection received endpoint '/sequences'");
+    if (!securityCheck(server, user_id)) return;
+    DynamicJsonDocument docs(8192);
+    sendHeader(200);
+    server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Sequences</h2>");
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+      File f = LittleFS.open("/sequences.json","r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(docs, buf.get());
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          server->sendContent_P("<table class='table table-striped'><thead><tr><th>#</th><th>Name</th><th>Trigger</th><th>Actions</th></tr></thead><tbody>");
+          for (int i=0;i< (int)arr.size(); i++) {
+            JsonObject s = arr[i];
+            String name = s["name"] | "";
+            String trig = s["trigger"] | "";
+            server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + trig + "</td><td>" +
+                                String("<a class='btn btn-default' href='/runsequence?id=") + String(i+1) + "'>Run</a> " +
+                                String("<a class='btn btn-primary' href='/sequences?edit=") + String(i+1) + "'>Edit</a> " +
+                                String("<a class='btn btn-danger' href='/deletesequence?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this sequence?\"") + ")'>Delete</a>" +
+                                String("</td></tr>") ).c_str());
+          }
+          server->sendContent_P("</tbody></table>");
+        }
+      }
+    }
+    sendFooter();
+  });
+
+  server->on("/savesequence", []() {
+    Serial.println("Connection received endpoint '/savesequence'");
+    if (!securityCheck(server, user_id)) return;
+    String name = server->arg("name");
+    String trigger = server->arg("trigger");
+    int trigger_cmd_index = server->hasArg("trigger_cmd_index") ? server->arg("trigger_cmd_index").toInt() : -1;
+    int cmd_index = server->hasArg("cmd_index") ? server->arg("cmd_index").toInt() : 0;
+    int original_id = server->hasArg("original_id") ? server->arg("original_id").toInt() : 0;
+    bool confirm = server->hasArg("confirm") && server->arg("confirm") == "1";
+
+    DynamicJsonDocument docs(8192);
+    JsonArray arr;
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+      File f = LittleFS.open("/sequences.json","r");
+      if (f) { size_t size = f.size(); std::unique_ptr<char[]> buf(new char[size]); f.readBytes(buf.get(), size); DeserializationError err = deserializeJson(docs, buf.get()); f.close(); if (!err && docs.is<JsonArray>()) arr = docs.as<JsonArray>(); }
+    }
+    if (!arr) arr = docs.createNestedArray();
+
+    if (name.length() == 0) name = String("seq_") + String(arr.size()+1);
+    if (trigger != "on_receive") trigger_cmd_index = -1;
+
+    int foundByName = -1;
+    for (int i=0;i<(int)arr.size();i++) if (String(arr[i]["name"]|"") == name) { foundByName = i; break; }
+    int orig_idx = (original_id>0)?(original_id-1):-1;
+
+    if (orig_idx>=0 && orig_idx < (int)arr.size()) {
+      // editing
+      if (name == String(arr[orig_idx]["name"]|"")) {
+        JsonObject seq = arr[orig_idx]; seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; seq.remove("elements"); JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index;
+        if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
+        server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+      }
+      if (foundByName>=0 && foundByName != orig_idx && !confirm) {
+        // ask for overwrite
+        sendHeader(200); server->sendContent((String("<div class='row'><div class='col-md-12'><h3>Confirm overwrite</h3><p>Sequence '") + name + "' exists. Overwrite?</p>").c_str());
+        server->sendContent((String("<form method='POST' action='/savesequence'><input type='hidden' name='name' value='") + name + "'/><input type='hidden' name='trigger' value='" + trigger + "'/><input type='hidden' name='cmd_index' value='" + String(cmd_index) + "'/><input type='hidden' name='original_id' value='" + String(original_id) + "'/><input type='hidden' name='confirm' value='1'/><button class='btn btn-danger' type='submit'>Overwrite</button> <a class='btn btn-default' href='/sequences'>Cancel</a></form></div></div>").c_str()); sendFooter(); return;
+      }
+      // otherwise append new
+      JsonObject seq = arr.createNestedObject(); seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+    }
+
+    if (foundByName>=0 && !confirm) { sendHeader(200); server->sendContent((String("<div class='row'><div class='col-md-12'><h3>Confirm overwrite</h3><p>Sequence '") + name + "' exists. Overwrite?</p><form method='POST' action='/savesequence'><input type='hidden' name='name' value='" + name + "'/><input type='hidden' name='trigger' value='" + trigger + "'/><input type='hidden' name='cmd_index' value='" + String(cmd_index) + "'/><input type='hidden' name='confirm' value='1'/><button class='btn btn-danger' type='submit'>Overwrite</button> <a class='btn btn-default' href='/sequences'>Cancel</a></form></div></div>").c_str()); sendFooter(); return; }
+
+    if (foundByName>=0) {
+      JsonObject seq = arr[foundByName]; seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; seq.remove("elements"); JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return; }
+
+    // append
+    {
+      JsonObject seq = arr.createNestedObject(); seq["name"] = name; seq["trigger"] = trigger; seq["trigger_cmd_index"] = trigger_cmd_index; JsonArray elems = seq.createNestedArray("elements"); JsonObject el = elems.createNestedObject(); el["action"]="transmit"; el["cmd_index"] = cmd_index; if (LittleFS.begin()) { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
+      server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); return;
+    }
+  });
+
+  server->on("/deletesequence", []() {
+    Serial.println("Connection received endpoint '/deletesequence'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt(); if (id<=0) { sendHomePage("Invalid id","Error",3); return; }
+    DynamicJsonDocument docs(4096); bool changed=false;
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) { File f = LittleFS.open("/sequences.json","r"); if (f) { size_t size = f.size(); std::unique_ptr<char[]> buf(new char[size]); f.readBytes(buf.get(), size); DeserializationError err = deserializeJson(docs, buf.get()); f.close(); if (!err && docs.is<JsonArray>()) { JsonArray arr = docs.as<JsonArray>(); int idx = id-1; if (idx>=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed=true; } } } }
+    if (changed && LittleFS.begin()) { JsonArray narr = docs.as<JsonArray>(); if (narr.size()==0) { if (LittleFS.exists("/sequences.json")) LittleFS.remove("/sequences.json"); } else { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } }
+    if (changed) { server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); } else sendHomePage("Sequence not found","Alert",2);
+  });
+
+  server->on("/runsequence", []() {
+    Serial.println("Connection received endpoint '/runsequence'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+
+    DynamicJsonDocument sdocs(4096);
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+      File f = LittleFS.open("/sequences.json", "r");
+      if (f) {
+        size_t size = f.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        f.readBytes(buf.get(), size);
+        DeserializationError err = deserializeJson(sdocs, buf.get());
+        f.close();
+        if (!err && sdocs.is<JsonArray>()) {
+          JsonArray arr = sdocs.as<JsonArray>();
+          int idx = id - 1;
+          if (idx >= 0 && idx < arr.size()) {
+            JsonObject seq = arr[idx];
+            String sname = seq["name"] | "";
+            Serial.println(String("Running sequence '") + sname + "'");
+            if (seq.containsKey("elements") && seq["elements"].is<JsonArray>()) {
+              JsonArray elems = seq["elements"].as<JsonArray>();
+              if (elems.size() > 0) {
+                JsonObject first = elems[0];
+                String action = first["action"] | "";
+                if (action == "transmit") {
+                  int cmd_idx = first["cmd_index"] | 0;
+                  DynamicJsonDocument cdocs(4096);
+                  if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+                    File cf = LittleFS.open("/commands.json", "r");
+                    if (cf) {
+                      size_t csize = cf.size();
+                      std::unique_ptr<char[]> cbuf(new char[csize]);
+                      cf.readBytes(cbuf.get(), csize);
+                      DeserializationError cerr = deserializeJson(cdocs, cbuf.get());
+                      cf.close();
+                      if (!cerr && cdocs.is<JsonArray>()) {
+                        JsonArray carr = cdocs.as<JsonArray>();
+                        if (cmd_idx >= 0 && cmd_idx < static_cast<int>(carr.size())) {
+                          JsonObject cmd = carr[cmd_idx];
+                          String cname = cmd["name"] | "";
+                          String data = cmd["data"] | "";
+                          String encoding = cmd["encoding"] | "";
+                          int length = cmd["length"] | 0;
+                          String address = cmd["address"] | "0x0";
+                          long addr = strtoul(address.c_str(), 0, 0);
+                          Serial.println(String("Transmitting saved command '") + cname + "' (index " + String(cmd_idx) + ") as part of sequence '" + sname + "'");
+                          irblast(encoding, data, length, 1000, 1, 1, addr, pickIRsend(1));
+                          sendHomePage("Sequence run (first element executed)", "Running", 1);
+                          return;
+                        }
+                      }
+                    }
+                  }
+                  sendHomePage("Referenced command not found", "Alert", 2);
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    sendHomePage("Sequence not found", "Alert", 2);
   });
 
   server->on("/state", []() {
@@ -1536,6 +1921,25 @@ void sendCodePage(Code selCode, int httpcode){
   server->sendContent_P("          <dl class='dl-horizontal'>\n");
   server->sendContent_P("            <dt>Timestamp</dt>\n");
   server->sendContent_P(("            <dd><code>" + epochToString(selCode.timestamp)  + "</code></dd></dl>\n").c_str());
+  server->sendContent_P("        </div></div>\n");
+
+  // Save Command form
+  server->sendContent_P("      <div class='row'>\n");
+  server->sendContent_P("        <div class='col-md-12'>\n");
+  server->sendContent_P("          <h3>Save this command</h3>\n");
+  server->sendContent_P("          <form method='POST' action='/savecommand'>\n");
+  server->sendContent_P("            <div class='form-group'>\n");
+  server->sendContent_P("              <label for='name'>Command Name:</label>\n");
+  server->sendContent_P("              <input type='text' class='form-control' id='name' name='name' placeholder='Enter command name' required>\n");
+  server->sendContent_P("            </div>\n");
+  server->sendContent_P(("            <input type='hidden' name='data' value='" + String(selCode.data) + "'>\n").c_str());
+  server->sendContent_P(("            <input type='hidden' name='encoding' value='" + String(selCode.encoding) + "'>\n").c_str());
+  server->sendContent_P(("            <input type='hidden' name='length' value='" + String(selCode.bits) + "'>\n").c_str());
+  server->sendContent_P(("            <input type='hidden' name='address' value='" + String(selCode.address) + "'>\n").c_str());
+  server->sendContent_P(("            <input type='hidden' name='raw' value='" + String(selCode.raw) + "'>\n").c_str());
+  server->sendContent_P("            <button type='submit' class='btn btn-primary'>Save Command</button>\n");
+  server->sendContent_P("            <a href='/commands' class='btn btn-default'>Back to Commands</a>\n");
+  server->sendContent_P("          </form>\n");
   server->sendContent_P("        </div></div>\n");
   server->sendContent_P("      <div class='row'>\n");
   server->sendContent_P("        <div class='col-md-12'>\n");
