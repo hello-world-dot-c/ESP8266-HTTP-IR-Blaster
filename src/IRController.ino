@@ -129,6 +129,10 @@ time_t timeAuthError = 0;
 bool externalIPError = false;
 bool userIDError = false;
 
+// Shared JSON document for lightweight sequence trigger checks to avoid
+// repeated heap allocations and large stack usage in checkSequenceTriggers.
+static StaticJsonDocument<1024> sequenceTriggerDocs;
+
 class Code {
   public:
     char encoding[14] = "";
@@ -358,6 +362,7 @@ void sendSequenceForm(int editId) {
       String action = el["action"] | "transmit";
       int value = el["value"] | 1;
       int cmdIdx = el["cmd_index"] | -1;
+      int seqIdx = el["sequence_index"] | -1;
 
       server->sendContent_P("<div class='element-row' style='margin-bottom:10px; padding:10px; border:1px solid #ddd;'>");
       server->sendContent_P("<select class='form-control' name='element_action[]' style='display:inline-block; width:200px;' onchange='updateElement(this)'>");
@@ -373,6 +378,9 @@ void sendSequenceForm(int editId) {
       server->sendContent_P("<option value='stop'");
       if (action == "stop") server->sendContent_P(" selected");
       server->sendContent_P(">Stop</option>");
+      server->sendContent_P("<option value='run_sequence'");
+      if (action == "run_sequence") server->sendContent_P(" selected");
+      server->sendContent_P(">Run Sequence</option>");
       server->sendContent_P("</select>");
 
       // Number input - show only for "wait" action
@@ -402,6 +410,31 @@ void sendSequenceForm(int editId) {
       }
       server->sendContent_P("</select>");
 
+      // Sequence select - show only for "run_sequence" action
+      server->sendContent_P("<select class='form-control' name='element_sequence_index[]'");
+      if (action == "run_sequence") {
+        server->sendContent_P(" style='display:inline-block; width:200px; margin-left:10px;'");
+      } else {
+        server->sendContent_P(" style='display:none;'");
+      }
+      server->sendContent_P(">");
+      server->sendContent_P("<option value='-1'>Select Sequence</option>");
+      // Build a simple list of sequences by name from sequences.json (if available)
+      // For memory safety, we won't reload here; instead, we assume indices correspond
+      // to positions in /sequences.json as shown on the list page.
+      // Use the same seqDocs/arr already loaded when editing.
+      if (seqObj && seqDocs.is<JsonArray>()) {
+        JsonArray sarr = seqDocs.as<JsonArray>();
+        for (size_t sj = 0; sj < sarr.size(); sj++) {
+          JsonObject sobj = sarr[sj];
+          String sname = sobj["name"] | "";
+          server->sendContent((String("<option value='") + String(sj) + "'").c_str());
+          if (seqIdx == static_cast<int>(sj)) server->sendContent_P(" selected");
+          server->sendContent((String(">") + sname + "</option>").c_str());
+        }
+      }
+      server->sendContent_P("</select>");
+
       server->sendContent_P("<button type='button' class='btn btn-danger btn-sm' onclick='this.parentElement.remove()' style='margin-left:10px;'>Remove</button>");
       server->sendContent_P("</div>");
     }
@@ -414,6 +447,7 @@ void sendSequenceForm(int editId) {
     server->sendContent_P("<option value='transmit' selected>Transmit Command</option>");
     server->sendContent_P("<option value='wait_for_receive'>Wait for Receive</option>");
     server->sendContent_P("<option value='stop'>Stop</option>");
+    server->sendContent_P("<option value='run_sequence'>Run Sequence</option>");
     server->sendContent_P("</select>");
 
     // Number input - hidden by default since action is "transmit"
@@ -426,6 +460,19 @@ void sendSequenceForm(int editId) {
       String cmdName = cmdNames[j];
       server->sendContent((String("<option value='") + String(j) + "'").c_str());
       server->sendContent((String(">") + cmdName + "</option>").c_str());
+    }
+    server->sendContent_P("</select>");
+
+    // Sequence select - hidden by default
+    server->sendContent_P("<select class='form-control' name='element_sequence_index[]' style='display:none; width:200px; margin-left:10px;'>");
+    server->sendContent_P("<option value='-1'>Select Sequence</option>");
+    if (seqDocs.is<JsonArray>()) {
+      JsonArray sarr = seqDocs.as<JsonArray>();
+      for (size_t sj = 0; sj < sarr.size(); sj++) {
+        JsonObject sobj = sarr[sj];
+        String sname = sobj["name"] | "";
+        server->sendContent((String("<option value='") + String(sj) + "'>" + sname + "</option>").c_str());
+      }
     }
     server->sendContent_P("</select>");
 
@@ -462,11 +509,34 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("  var sel=d.querySelector('select[name=\"element_action[]\"]');");
   server->sendContent_P("  var val=d.querySelector('input[name=\"element_value[]\"]');");
   server->sendContent_P("  var cmd=d.querySelector('select[name=\"element_cmd_index[]\"]');");
+  server->sendContent_P("  var seq=d.querySelector('select[name=\"element_sequence_index[]\"]');");
   server->sendContent_P("  if(sel){sel.value='transmit';}");
   server->sendContent_P("  if(val){val.value='1';val.style.display='none';}");
-  server->sendContent_P("  if(cmd){cmd.value='-1';cmd.style.display='inline-block';}");
+  server->sendContent_P("  if(cmd){cmd.value='-1';cmd.style.cssText='display:inline-block; width:200px; margin-left:10px;';}");
+  server->sendContent_P("  if(seq){seq.value='-1';seq.style.display='none';}");
   server->sendContent_P("  c.appendChild(d);}");
-  server->sendContent_P("function updateElement(s){var r=s.parentElement;var v=r.querySelector('input[type=\"number\"]');var c=r.querySelector('select[name=\"element_cmd_index[]\"]');if(s.value=='wait'){v.style.cssText='display:inline-block; width:150px; margin-left:10px;';c.style.display='none';}else if(s.value=='transmit'||s.value=='wait_for_receive'){v.style.display='none';c.style.cssText='display:inline-block; width:200px; margin-left:10px;';}else{v.style.display='none';c.style.display='none';}}");
+  server->sendContent_P("function updateElement(s){");
+  server->sendContent_P("  var r=s.parentElement;");
+  server->sendContent_P("  var v=r.querySelector('input[type=\"number\"]');");
+  server->sendContent_P("  var c=r.querySelector('select[name=\"element_cmd_index[]\"]');");
+  server->sendContent_P("  var q=r.querySelector('select[name=\"element_sequence_index[]\"]');");
+  server->sendContent_P("  if(s.value=='wait'){");
+  server->sendContent_P("    if(v){v.style.cssText='display:inline-block; width:150px; margin-left:10px;';}");
+  server->sendContent_P("    if(c){c.style.display='none';}");
+  server->sendContent_P("    if(q){q.style.display='none';}");
+  server->sendContent_P("  }else if(s.value=='transmit'||s.value=='wait_for_receive'){");
+  server->sendContent_P("    if(v){v.style.display='none';}");
+  server->sendContent_P("    if(c){c.style.cssText='display:inline-block; width:200px; margin-left:10px;';}");
+  server->sendContent_P("    if(q){q.style.display='none';}");
+  server->sendContent_P("  }else if(s.value=='run_sequence'){");
+  server->sendContent_P("    if(v){v.style.display='none';}");
+  server->sendContent_P("    if(c){c.style.display='none';}");
+  server->sendContent_P("    if(q){q.style.cssText='display:inline-block; width:200px; margin-left:10px;';}");
+  server->sendContent_P("  }else{");
+  server->sendContent_P("    if(v){v.style.display='none';}");
+  server->sendContent_P("    if(c){c.style.display='none';}");
+  server->sendContent_P("    if(q){q.style.display='none';}");
+  server->sendContent_P("  }}");
   server->sendContent_P("updateTriggerParams();");
   server->sendContent_P("</script>");
 
@@ -930,29 +1000,22 @@ void checkSequenceTriggers(String triggerType, int cmdIndex) {
     return;
   }
   
-  // Calculate document size dynamically to avoid NoMemory errors
-  size_t fileSize = f.size();
-  size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
-  size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // Cap at 16KB
-  if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
-  
-  Serial.println(String("checkSequenceTriggers: fileSize=") + String(fileSize) + ", capacity=" + String(docCapacity));
-  
-  DynamicJsonDocument docs(docCapacity);
-  // Use stream deserialization for better memory efficiency
-  DeserializationError err = deserializeJson(docs, f);
+  // Use a shared static JSON document to avoid heap fragmentation and keep
+  // stack usage low when checking triggers frequently.
+  sequenceTriggerDocs.clear();
+  DeserializationError err = deserializeJson(sequenceTriggerDocs, f);
   f.close();
   if (err) {
     Serial.print("checkSequenceTriggers: deserializeJson error: ");
     Serial.println(err.c_str());
     return;
   }
-  if (!docs.is<JsonArray>()) {
+  if (!sequenceTriggerDocs.is<JsonArray>()) {
     Serial.println("checkSequenceTriggers: sequences.json is not an array");
     return;
   }
   
-  JsonArray arr = docs.as<JsonArray>();
+  JsonArray arr = sequenceTriggerDocs.as<JsonArray>();
   Serial.println(String("checkSequenceTriggers: found ") + String(arr.size()) + " sequences");
   for (size_t i = 0; i < arr.size(); i++) {
     JsonObject seq = arr[i];
@@ -1228,6 +1291,38 @@ void processSequences() {
       }
       continue;
     }
+
+    // Handle run_sequence element
+    if (action == "run_sequence") {
+      int targetIdx = element["sequence_index"] | -1;
+      if (targetIdx >= 0) {
+        // Look up target sequence name from the same seqArray
+        if (targetIdx < static_cast<int>(seqArray.size())) {
+          JsonObject targetSeq = seqArray[targetIdx];
+          String targetName = targetSeq["name"] | "";
+          Serial.println(String("Sequence action: run_sequence -> '") + targetName + "' (index " + String(targetIdx) + ")");
+
+          // Stop any existing instance of the target sequence, then start fresh.
+          // This matches the behavior of pressing the Run button on the target.
+          stopSequence(targetIdx);
+          startSequence(targetIdx, targetName);
+
+          // If we just requested to run ourselves, mark this instance as stopped so
+          // it will be cleaned up, avoiding any stale states.
+          if (targetIdx == state.sequenceIndex) {
+            state.state = "stopped";
+          }
+        } else {
+          Serial.println("Sequence: run_sequence target index out of range, skipping");
+        }
+      } else {
+        Serial.println("Sequence: invalid run_sequence index, skipping");
+      }
+
+      // Move to next element (or let cleanup handle stopped state)
+      state.currentElement++;
+      continue;
+    }
     
     // Unknown action, skip
     state.currentElement++;
@@ -1265,6 +1360,19 @@ void setup() {
     return;
 
   Serial.println("WiFi configuration complete");
+
+  // If static network settings (including DNS) are configured, apply them now so
+  // WiFi.dnsIP() and hostname lookups (NTP, external IP) work correctly.
+  if (strlen(static_ip) > 0 && strlen(static_gw) > 0 && strlen(static_sn) > 0 && strlen(static_dns) > 0) {
+    IPAddress sip, sgw, ssn, dns;
+    sip.fromString(static_ip);
+    sgw.fromString(static_gw);
+    ssn.fromString(static_sn);
+    dns.fromString(static_dns);
+    if (dns != (uint32_t)0) {
+      WiFi.config(sip, sgw, ssn, dns);
+    }
+  }
 
   if (strlen(host_name) > 0) {
     WiFi.hostname(host_name);
@@ -2065,7 +2173,8 @@ void setup() {
     String actions[10];
     String values[10];
     String cmdIndices[10];
-    int actionCount = 0, valueCount = 0, cmdIndexCount = 0;
+    String seqIndices[10];
+    int actionCount = 0, valueCount = 0, cmdIndexCount = 0, seqIndexCount = 0;
     int argCount = server->args();
     for (int i = 0; i < argCount; i++) {
       String argName = server->argName(i);
@@ -2075,6 +2184,8 @@ void setup() {
         values[valueCount++] = server->arg(i);
       } else if (argName == "element_cmd_index[]" && cmdIndexCount < 10) {
         cmdIndices[cmdIndexCount++] = server->arg(i);
+      } else if (argName == "element_sequence_index[]" && seqIndexCount < 10) {
+        seqIndices[seqIndexCount++] = server->arg(i);
       }
     }
 
@@ -2090,6 +2201,9 @@ void setup() {
       } else if (action == "transmit" || action == "wait_for_receive") {
         int ci = (i < cmdIndexCount && cmdIndices[i].length() > 0) ? cmdIndices[i].toInt() : -1;
         el["cmd_index"] = ci;
+      } else if (action == "run_sequence") {
+        int si = (i < seqIndexCount && seqIndices[i].length() > 0) ? seqIndices[i].toInt() : -1;
+        el["sequence_index"] = si;
       }
     }
 
@@ -2238,10 +2352,14 @@ void setup() {
       return;
     }
     
-    // "Run" forces a new execution - stop any existing instance first
+    // Get sequence name for logging / non-JSON start
+    JsonObject seq = arr[sequenceIndex];
+    String seqName = seq["name"] | "";
+    
+    // "Run" forces a new execution - stop any existing instance first, then start fresh
     stopSequence(sequenceIndex);
-    startSequence(sequenceIndex);
-    server->sendHeader("Location", "/sequences?status=Sequence%20started&kind=success");
+    startSequence(sequenceIndex, seqName);
+    server->sendHeader("Location", "/sequences?status=Sequence%20run%20(restarted)&kind=success");
     server->send(303, "text/plain", "");
   });
 
@@ -2895,6 +3013,7 @@ void sendHeader(int httpcode) {
       // Navigation buttons
       server->sendContent_P("      <div class='row'>\n");
       server->sendContent_P("        <div class='col-md-12'>\n");
+      server->sendContent_P("          <a class='btn btn-default' href='/'>Home</a> ");
       server->sendContent_P("          <a class='btn btn-default' href='/commands'>Commands</a> ");
       server->sendContent_P("          <a class='btn btn-default' href='/sequences'>Sequences</a>\n");
       server->sendContent_P("        </div>\n");
