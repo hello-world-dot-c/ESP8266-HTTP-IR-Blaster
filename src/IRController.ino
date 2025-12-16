@@ -10,6 +10,8 @@
 #include <Ticker.h>
 #include <TimeLib.h>
 #include <LittleFS.h>
+#include <vector>
+#include <algorithm>
 
 // User settings are below here
 //+=============================================================================
@@ -139,12 +141,32 @@ class Code {
     bool valid = false;
 };
 
+// Sequence state management
+struct SequenceState {
+  int sequenceIndex = -1;           // Index in sequences.json array
+  int currentElement = 0;          // Current element being executed
+  String state = "waiting";        // waiting, running, stopped
+  unsigned long waitEndTime = 0;   // For 'wait' elements
+  unsigned long lastPeriodicTrigger = 0; // For 'periodical' triggers
+  unsigned long lastReceiveCheck = 0;    // For 'wait_for_receive' elements
+  uint64_t waitForReceiveCode = 0;      // Code to wait for
+  decode_type_t waitForReceiveType = UNKNOWN; // Type of code to wait for
+  bool startupTriggered = false;   // Track if startup trigger already fired
+};
+
+std::vector<SequenceState> sequenceStates;
+
 // Declare prototypes
 void sendCodePage(Code selCode);
 void sendCodePage(Code selCode, int httpcode);
 void cvrtCode(Code& codeData, decode_results *results);
 void copyCode (Code& c1, Code& c2); 
 void sendSequenceForm(int editId);
+void processSequences();
+void startSequence(int sequenceIndex);
+void startSequence(int sequenceIndex, String sequenceName);
+void stopSequence(int sequenceIndex);
+void checkSequenceTriggers(String triggerType, int cmdIndex = -1);
 
 Code last_recv;
 Code last_recv_2;
@@ -234,7 +256,8 @@ void sendSequenceForm(int editId) {
   }
 
   // Load existing sequence if editing
-  DynamicJsonDocument seqDocs(8192);
+  // Use a modest JSON document size; sequences.json is typically small
+  DynamicJsonDocument seqDocs(2048);
   JsonObject seqObj;
   if (editId > 0 && LittleFS.begin() && LittleFS.exists("/sequences.json")) {
     File f = LittleFS.open("/sequences.json","r");
@@ -247,6 +270,11 @@ void sendSequenceForm(int editId) {
         if (idx >= 0 && idx < static_cast<int>(arr.size())) {
           seqObj = arr[idx];
         }
+      } else if (err) {
+        Serial.print("sendSequenceForm: sequences.json deserialize error: ");
+        Serial.println(err.c_str());
+      } else {
+        Serial.println("sendSequenceForm: sequences.json is not a JsonArray");
       }
     }
   }
@@ -869,6 +897,349 @@ bool setupWifi(bool resetConf) {
   return true;
 }
 
+//+=============================================================================
+// Sequence processing functions
+//+=============================================================================
+
+// Check and trigger sequences based on trigger type
+void checkSequenceTriggers(String triggerType, int cmdIndex) {
+  // Guard against duplicate calls within 100ms (debounce)
+  static unsigned long lastTriggerTime = 0;
+  static String lastTriggerType = "";
+  static int lastCmdIndex = -1;
+  unsigned long now = millis();
+  
+  if (triggerType == lastTriggerType && cmdIndex == lastCmdIndex && (now - lastTriggerTime) < 100) {
+    Serial.println(String("checkSequenceTriggers: duplicate call ignored (debounce)"));
+    return;
+  }
+  
+  lastTriggerTime = now;
+  lastTriggerType = triggerType;
+  lastCmdIndex = cmdIndex;
+  
+  Serial.println(String("checkSequenceTriggers: triggerType=") + triggerType + ", cmdIndex=" + String(cmdIndex));
+  if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+    Serial.println("checkSequenceTriggers: sequences.json not found");
+    return;
+  }
+  
+  File f = LittleFS.open("/sequences.json", "r");
+  if (!f) {
+    Serial.println("checkSequenceTriggers: failed to open sequences.json");
+    return;
+  }
+  
+  // Calculate document size dynamically to avoid NoMemory errors
+  size_t fileSize = f.size();
+  size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
+  size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // Cap at 16KB
+  if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+  
+  Serial.println(String("checkSequenceTriggers: fileSize=") + String(fileSize) + ", capacity=" + String(docCapacity));
+  
+  DynamicJsonDocument docs(docCapacity);
+  // Use stream deserialization for better memory efficiency
+  DeserializationError err = deserializeJson(docs, f);
+  f.close();
+  if (err) {
+    Serial.print("checkSequenceTriggers: deserializeJson error: ");
+    Serial.println(err.c_str());
+    return;
+  }
+  if (!docs.is<JsonArray>()) {
+    Serial.println("checkSequenceTriggers: sequences.json is not an array");
+    return;
+  }
+  
+  JsonArray arr = docs.as<JsonArray>();
+  Serial.println(String("checkSequenceTriggers: found ") + String(arr.size()) + " sequences");
+  for (size_t i = 0; i < arr.size(); i++) {
+    JsonObject seq = arr[i];
+    String seqTrigger = seq["trigger"] | "";
+    String seqName = seq["name"] | "";
+    Serial.println(String("checkSequenceTriggers: checking sequence ") + String(i) + " '" + seqName + "', trigger=" + seqTrigger);
+    if (seqTrigger != triggerType) {
+      Serial.println(String("checkSequenceTriggers: trigger mismatch (") + seqTrigger + " != " + triggerType + ")");
+      continue;
+    }
+    
+    // Check trigger-specific conditions
+    if (triggerType == "on_receive" || triggerType == "on_transmit") {
+      // Read trigger_cmd_index - handle both int and string types
+      int triggerCmdIdx = -1;
+      if (seq.containsKey("trigger_cmd_index")) {
+        if (seq["trigger_cmd_index"].is<int>()) {
+          triggerCmdIdx = seq["trigger_cmd_index"].as<int>();
+        } else if (seq["trigger_cmd_index"].is<const char*>()) {
+          triggerCmdIdx = atoi(seq["trigger_cmd_index"].as<const char*>());
+        } else {
+          triggerCmdIdx = seq["trigger_cmd_index"] | -1;
+        }
+      }
+      Serial.println(String("checkSequenceTriggers: sequence trigger_cmd_index=") + String(triggerCmdIdx) + ", cmdIndex=" + String(cmdIndex));
+      if (triggerCmdIdx != cmdIndex) {
+        Serial.println(String("checkSequenceTriggers: command index mismatch (") + String(triggerCmdIdx) + " != " + String(cmdIndex) + "), skipping");
+        continue;
+      }
+      Serial.println("checkSequenceTriggers: command index matches!");
+    }
+    
+    // Start the sequence (pass name to avoid reloading file)
+    Serial.println(String("checkSequenceTriggers: starting sequence ") + String(i) + " '" + seqName + "'");
+    startSequence(i, seqName);
+  }
+}
+
+// Start a sequence execution (overload that accepts sequence name to avoid reloading file)
+void startSequence(int sequenceIndex, String sequenceName) {
+  Serial.println(String("startSequence: called with index ") + String(sequenceIndex) + ", name='" + sequenceName + "'");
+  
+  // Check if sequence is already running
+  for (size_t i = 0; i < sequenceStates.size(); i++) {
+    if (sequenceStates[i].sequenceIndex == sequenceIndex && 
+        sequenceStates[i].state == "running") {
+      Serial.println(String("Sequence '") + sequenceName + "' is already running");
+      return;
+    }
+  }
+  
+  // Create new sequence state
+  SequenceState state;
+  state.sequenceIndex = sequenceIndex;
+  state.currentElement = 0;
+  state.state = "running";
+  state.waitEndTime = 0;
+  state.lastPeriodicTrigger = 0;
+  state.lastReceiveCheck = 0;
+  state.waitForReceiveCode = 0;
+  state.waitForReceiveType = UNKNOWN;
+  
+  sequenceStates.push_back(state);
+  Serial.println(String("Started sequence '") + sequenceName + "' (index " + String(sequenceIndex) + ")");
+}
+
+// Start a sequence execution (legacy version that loads file - use only when name not available)
+void startSequence(int sequenceIndex) {
+  Serial.println(String("startSequence: called with index ") + String(sequenceIndex) + " (loading file)");
+  if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+    Serial.println("startSequence: sequences.json not found");
+    return;
+  }
+  
+  DynamicJsonDocument docs(8192);
+  File f = LittleFS.open("/sequences.json", "r");
+  if (!f) {
+    Serial.println("startSequence: failed to open sequences.json");
+    return;
+  }
+  DeserializationError err = deserializeJson(docs, f);
+  f.close();
+  if (err) {
+    Serial.print("startSequence: deserializeJson error: ");
+    Serial.println(err.c_str());
+    return;
+  }
+  if (!docs.is<JsonArray>()) {
+    Serial.println("startSequence: sequences.json is not an array");
+    return;
+  }
+  
+  JsonArray arr = docs.as<JsonArray>();
+  Serial.println(String("startSequence: array size=") + String(arr.size()));
+  if (sequenceIndex < 0 || sequenceIndex >= static_cast<int>(arr.size())) {
+    Serial.println(String("startSequence: index out of range (") + String(sequenceIndex) + " >= " + String(arr.size()) + ")");
+    return;
+  }
+  
+  JsonObject seq = arr[sequenceIndex];
+  String sname = seq["name"] | "";
+  
+  // Call the overloaded version
+  startSequence(sequenceIndex, sname);
+}
+
+// Stop a sequence execution
+void stopSequence(int sequenceIndex) {
+  for (size_t i = 0; i < sequenceStates.size(); i++) {
+    if (sequenceStates[i].sequenceIndex == sequenceIndex) {
+      sequenceStates[i].state = "stopped";
+      Serial.println(String("Stopped sequence index ") + String(sequenceIndex));
+      return;
+    }
+  }
+}
+
+// Process all running sequences (non-blocking)
+void processSequences() {
+  if (sequenceStates.size() == 0) return;
+
+  if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) return;
+  
+  File f = LittleFS.open("/sequences.json", "r");
+  if (!f) return;
+
+  // Calculate document size dynamically to avoid NoMemory errors
+  size_t fileSize = f.size();
+  size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
+  size_t docCapacity = (calculatedCapacity < 8192) ? calculatedCapacity : 8192; // Cap at 8KB
+  if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+
+  DynamicJsonDocument seqDocs(docCapacity);
+  DeserializationError err = deserializeJson(seqDocs, f);
+  f.close();
+  if (err || !seqDocs.is<JsonArray>()) return;
+  
+  JsonArray seqArray = seqDocs.as<JsonArray>();
+  
+  // Also load commands for transmit actions
+  DynamicJsonDocument cmdDocs(4096);
+  JsonArray cmdArray;
+  bool commandsLoaded = false;
+  if (LittleFS.exists("/commands.json")) {
+    File cf = LittleFS.open("/commands.json", "r");
+    if (cf) {
+      DeserializationError cerr = deserializeJson(cmdDocs, cf);
+      cf.close();
+      if (!cerr && cmdDocs.is<JsonArray>()) {
+        cmdArray = cmdDocs.as<JsonArray>();
+        commandsLoaded = true;
+      }
+    }
+  }
+  
+  unsigned long currentMillis = millis();
+  
+  // Process each running sequence
+  for (size_t i = 0; i < sequenceStates.size(); i++) {
+    SequenceState& state = sequenceStates[i];
+    
+    if (state.state != "running") continue;
+    if (state.sequenceIndex < 0 || state.sequenceIndex >= static_cast<int>(seqArray.size())) {
+      state.state = "stopped";
+      continue;
+    }
+    
+    JsonObject seq = seqArray[state.sequenceIndex];
+    if (!seq.containsKey("elements") || !seq["elements"].is<JsonArray>()) {
+      state.state = "stopped";
+      continue;
+    }
+    
+    JsonArray elements = seq["elements"].as<JsonArray>();
+    if (state.currentElement >= static_cast<int>(elements.size())) {
+      // Sequence completed
+      state.state = "stopped";
+      String sname = seq["name"] | "";
+      Serial.println(String("Sequence '") + sname + "' completed");
+      continue;
+    }
+    
+    JsonObject element = elements[state.currentElement];
+    String action = element["action"] | "";
+    
+    // Handle wait element
+    if (action == "wait") {
+      if (state.waitEndTime == 0) {
+        int waitSeconds = element["value"] | 1;
+        state.waitEndTime = currentMillis + (waitSeconds * 1000);
+        Serial.println(String("Sequence waiting ") + String(waitSeconds) + " seconds");
+      } else if (currentMillis >= state.waitEndTime) {
+        // Wait completed, move to next element
+        state.currentElement++;
+        state.waitEndTime = 0;
+      }
+      continue;
+    }
+    
+    // Handle wait_for_receive element
+    if (action == "wait_for_receive") {
+      if (state.waitForReceiveCode == 0) {
+        // Initialize wait condition
+        int cmdIdx = element["cmd_index"] | -1;
+        if (cmdIdx >= 0 && cmdIdx < static_cast<int>(cmdArray.size()) && commandsLoaded) {
+          JsonObject cmd = cmdArray[cmdIdx];
+          String data = cmd["data"] | "";
+          String encoding = cmd["encoding"] | "";
+          state.waitForReceiveCode = strtoull(("0x" + data).c_str(), 0, 0);
+          state.waitForReceiveType = strToDecodeType(encoding.c_str());
+          state.lastReceiveCheck = (unsigned long)last_recv.timestamp; // Store timestamp when we start waiting
+          Serial.println(String("Sequence waiting for receive: ") + encoding + " " + data);
+        } else {
+          // Invalid command, skip this element
+          Serial.println("Sequence: invalid command index for wait_for_receive, skipping");
+          state.currentElement++;
+        }
+      } else {
+        // Check if we received the expected code
+        if (last_recv.valid && last_recv.timestamp > 0) {
+          // Check if this is a new receive (timestamp is newer than when we started waiting)
+          time_t waitStartTime = (time_t)state.lastReceiveCheck;
+          if (last_recv.timestamp > waitStartTime) {
+            // Check if received code matches
+            uint64_t receivedCode = strtoull(("0x" + String(last_recv.data)).c_str(), 0, 0);
+            decode_type_t receivedType = strToDecodeType(last_recv.encoding);
+            
+            if (receivedCode == state.waitForReceiveCode && 
+                receivedType == state.waitForReceiveType) {
+              // Match found, move to next element
+              Serial.println("Sequence: received expected code, continuing");
+              state.currentElement++;
+              state.waitForReceiveCode = 0;
+              state.waitForReceiveType = UNKNOWN;
+              state.lastReceiveCheck = 0;
+            }
+            // Update last check time to avoid re-checking the same code
+            state.lastReceiveCheck = (unsigned long)last_recv.timestamp;
+          }
+        }
+      }
+      continue;
+    }
+    
+    // Handle stop element
+    if (action == "stop") {
+      state.state = "stopped";
+      Serial.println("Sequence stopped by stop element");
+      continue;
+    }
+    
+    // Handle transmit element
+    if (action == "transmit") {
+      int cmdIdx = element["cmd_index"] | -1;
+      if (cmdIdx >= 0 && cmdIdx < static_cast<int>(cmdArray.size()) && commandsLoaded) {
+        JsonObject cmd = cmdArray[cmdIdx];
+        String cname = cmd["name"] | "";
+        String data = cmd["data"] | "";
+        String encoding = cmd["encoding"] | "";
+        int length = cmd["length"] | 0;
+        String address = cmd["address"] | "0x0";
+        long addr = strtoul(address.c_str(), 0, 0);
+        
+        Serial.println(String("Sequence transmitting: ") + cname);
+        irblast(encoding, data, length, 1000, 1, 100, 1, addr, pickIRsend(1));
+        
+        // Move to next element after transmit
+        state.currentElement++;
+      } else {
+        // Invalid command, skip this element
+        Serial.println("Sequence: invalid command index, skipping");
+        state.currentElement++;
+      }
+      continue;
+    }
+    
+    // Unknown action, skip
+    state.currentElement++;
+  }
+  
+  // Clean up stopped sequences
+  sequenceStates.erase(
+    std::remove_if(sequenceStates.begin(), sequenceStates.end(),
+      [](const SequenceState& s) { return s.state == "stopped"; }),
+    sequenceStates.end()
+  );
+}
 
 //+=============================================================================
 // Setup ESP8266WebServer/MQTT and IR receiver/blaster
@@ -1203,6 +1574,7 @@ void setup() {
             String name = v["name"] | "";
             String enc = v["encoding"] | "";
             server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + enc + "</td><td>" +
+                                String("<a class='btn btn-success' href='/sendcommand?id=") + String(i+1) + "'>Send</a> " +
                                 String("<a class='btn btn-primary' href='/editcommand?id=") + String(i+1) + "'>Edit</a> " +
                                 String("<a class='btn btn-danger' href='/deletecommand?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this command?\"") + ")'>Delete</a>" +
                                 String("</td></tr>" ) ).c_str());
@@ -1401,6 +1773,72 @@ void setup() {
     else sendHomePage("Command not found","Alert",2);
   });
 
+  server->on("/sendcommand", []() {
+    Serial.println("Connection received endpoint '/sendcommand'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { 
+      sendHomePage("Invalid id", "Error", 3); 
+      return; 
+    }
+    
+    // Optional parameters
+    int rdelay = server->hasArg("rdelay") ? server->arg("rdelay").toInt() : 1000;
+    int pulse = server->hasArg("pulse") ? server->arg("pulse").toInt() : 1;
+    int pdelay = server->hasArg("pdelay") ? server->arg("pdelay").toInt() : 100;
+    int repeat = server->hasArg("repeat") ? server->arg("repeat").toInt() : 1;
+    int out = server->hasArg("out") ? server->arg("out").toInt() : 1;
+    bool simple = server->hasArg("simple");
+    
+    DynamicJsonDocument docs(4096);
+    if (!LittleFS.begin() || !LittleFS.exists("/commands.json")) {
+      sendHomePage("Commands file not found", "Error", 3);
+      return;
+    }
+    
+    File f = LittleFS.open("/commands.json", "r");
+    if (!f) {
+      sendHomePage("Failed to open commands file", "Error", 3);
+      return;
+    }
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      sendHomePage("Failed to parse commands file", "Error", 3);
+      return;
+    }
+    
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    if (idx < 0 || idx >= static_cast<int>(arr.size())) {
+      sendHomePage("Command not found", "Error", 3);
+      return;
+    }
+    
+    JsonObject cmd = arr[idx];
+    String cname = cmd["name"] | "";
+    String data = cmd["data"] | "";
+    String encoding = cmd["encoding"] | "";
+    int length = cmd["length"] | 0;
+    String address = cmd["address"] | "0x0";
+    long addr = strtoul(address.c_str(), 0, 0);
+    
+    Serial.println(String("Sending saved command '") + cname + "' (index " + String(id) + ")");
+    
+    if (simple) {
+      sendCorsHeaders();
+      server->send(200, "text/plain", "Success, code sent");
+    }
+    
+    // Send the command
+    // Note: irblast() will automatically check for on_transmit triggers, so we don't need to call checkSequenceTriggers here
+    irblast(encoding, data, length, rdelay, pulse, pdelay, repeat, addr, pickIRsend(out));
+    
+    if (!simple) {
+      sendHomePage(String("Command '") + cname + "' sent", "Success", 1);
+    }
+  });
+
   // ----- Sequences endpoints -----
   server->on("/sequences", []() {
     Serial.println("Connection received endpoint '/sequences'");
@@ -1412,7 +1850,6 @@ void setup() {
       return;
     }
 
-    DynamicJsonDocument docs(8192);
     sendHeader(200);
     server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Sequences</h2>");
     server->sendContent_P("<a class='btn btn-primary' href='/sequences?add=1'>Add New Sequence</a><br/><br/>");
@@ -1420,22 +1857,53 @@ void setup() {
       File f = LittleFS.open("/sequences.json","r");
       if (f) {
         size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(docs, buf.get());
+        // Calculate JSON document capacity dynamically based on file size
+        size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+        size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096; // Cap at 4KB
+        if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+
+        DynamicJsonDocument docs(docCapacity);
+        DeserializationError err = deserializeJson(docs, f);
         f.close();
         if (!err && docs.is<JsonArray>()) {
           JsonArray arr = docs.as<JsonArray>();
-          server->sendContent_P("<table class='table table-striped'><thead><tr><th>#</th><th>Name</th><th>Trigger</th><th>Actions</th></tr></thead><tbody>");
+          server->sendContent_P("<table class='table table-striped'><thead><tr><th>#</th><th>Name</th><th>Trigger</th><th>State</th><th>Actions</th></tr></thead><tbody>");
           for (int i=0;i< (int)arr.size(); i++) {
             JsonObject s = arr[i];
             String name = s["name"] | "";
             String trig = s["trigger"] | "";
-            server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + trig + "</td><td>" +
-                                String("<a class='btn btn-default' href='/runsequence?id=") + String(i+1) + "'>Run</a> " +
-                                String("<a class='btn btn-primary' href='/sequences?edit=") + String(i+1) + "'>Edit</a> " +
-                                String("<a class='btn btn-danger' href='/deletesequence?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this sequence?\"") + ")'>Delete</a>" +
-                                String("</td></tr>") ).c_str());
+            
+            // Find sequence state (prioritize running over waiting)
+            String stateStr = "waiting";
+            bool isRunning = false;
+            bool hasRunning = false;
+            for (size_t j = 0; j < sequenceStates.size(); j++) {
+              if (sequenceStates[j].sequenceIndex == i) {
+                if (sequenceStates[j].state == "running") {
+                  stateStr = "running";
+                  isRunning = true;
+                  hasRunning = true;
+                  break; // Prefer running state
+                } else if (sequenceStates[j].state == "stopped") {
+                  stateStr = "stopped";
+                } else if (!hasRunning && sequenceStates[j].state == "waiting") {
+                  stateStr = "waiting";
+                }
+              }
+            }
+            
+            String stateBadge = "<span class='badge'>" + stateStr + "</span>";
+            String actionButtons = String("<a class='btn btn-default' href='/runsequence?id=") + String(i+1) + "'>Run</a> ";
+            if (isRunning) {
+              actionButtons += String("<a class='btn btn-warning' href='/stopsequence?id=") + String(i+1) + "'>Stop</a> ";
+            } else {
+              actionButtons += String("<a class='btn btn-success' href='/startsequence?id=") + String(i+1) + "'>Start</a> ";
+            }
+            actionButtons += String("<a class='btn btn-primary' href='/sequences?edit=") + String(i+1) + "'>Edit</a> ";
+            actionButtons += String("<a class='btn btn-info' href='/clonesequence?id=") + String(i+1) + "'>Clone</a> ";
+            actionButtons += String("<a class='btn btn-danger' href='/deletesequence?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this sequence?\"") + ")'>Delete</a>";
+            
+            server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + trig + "</td><td>" + stateBadge + "</td><td>" + actionButtons + "</td></tr>").c_str());
           }
           server->sendContent_P("</tbody></table>");
         }
@@ -1601,63 +2069,107 @@ void setup() {
     int id = server->arg("id").toInt();
     if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
 
-    DynamicJsonDocument sdocs(8192);
-    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
-      File f = LittleFS.open("/sequences.json", "r");
-      if (f) {
-        DeserializationError err = deserializeJson(sdocs, f);
-        f.close();
-        if (!err && sdocs.is<JsonArray>()) {
-          JsonArray arr = sdocs.as<JsonArray>();
-          int idx = id - 1;
-          if (idx >= 0 && idx < static_cast<int>(arr.size())) {
-            JsonObject seq = arr[idx];
-            String sname = seq["name"] | "";
-            Serial.println(String("Running sequence '") + sname + "'");
-            if (seq.containsKey("elements") && seq["elements"].is<JsonArray>()) {
-              JsonArray elems = seq["elements"].as<JsonArray>();
-              if (elems.size() > 0) {
-                JsonObject first = elems[0];
-                String action = first["action"] | "";
-                if (action == "transmit") {
-                  int cmd_idx = first["cmd_index"] | 0;
-                  DynamicJsonDocument cdocs(4096);
-                  if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
-                    File cf = LittleFS.open("/commands.json", "r");
-                    if (cf) {
-                      size_t csize = cf.size();
-                      std::unique_ptr<char[]> cbuf(new char[csize]);
-                      cf.readBytes(cbuf.get(), csize);
-                      DeserializationError cerr = deserializeJson(cdocs, cbuf.get());
-                      cf.close();
-                      if (!cerr && cdocs.is<JsonArray>()) {
-                        JsonArray carr = cdocs.as<JsonArray>();
-                        if (cmd_idx >= 0 && cmd_idx < static_cast<int>(carr.size())) {
-                          JsonObject cmd = carr[cmd_idx];
-                          String cname = cmd["name"] | "";
-                          String data = cmd["data"] | "";
-                          String encoding = cmd["encoding"] | "";
-                          int length = cmd["length"] | 0;
-                          String address = cmd["address"] | "0x0";
-                          long addr = strtoul(address.c_str(), 0, 0);
-                          Serial.println(String("Transmitting saved command '") + cname + "' (index " + String(cmd_idx) + ") as part of sequence '" + sname + "'");
-                          irblast(encoding, data, length, 1000, 1, 100, 1, addr, pickIRsend(1));
-                          sendHomePage("Sequence run (first element executed)", "Running", 1);
-                          return;
-                        }
-                      }
-                    }
-                  }
-                  sendHomePage("Referenced command not found", "Alert", 2);
-                  return;
-                }
-              }
-            }
-          }
-        }
+    int sequenceIndex = id - 1; // Convert 1-based to 0-based index
+    // "Run" forces a new execution - stop any existing instance first
+    stopSequence(sequenceIndex);
+    startSequence(sequenceIndex);
+    server->sendHeader("Location","/sequences");
+    server->send(303,"text/plain","");
+  });
+
+  server->on("/startsequence", []() {
+    Serial.println("Connection received endpoint '/startsequence'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+
+    int sequenceIndex = id - 1;
+    // "Start" only starts if not already running (startSequence checks this)
+    startSequence(sequenceIndex);
+    server->sendHeader("Location","/sequences");
+    server->send(303,"text/plain","");
+  });
+
+  server->on("/stopsequence", []() {
+    Serial.println("Connection received endpoint '/stopsequence'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+
+    int sequenceIndex = id - 1;
+    stopSequence(sequenceIndex);
+    server->sendHeader("Location","/sequences");
+    server->send(303,"text/plain","");
+  });
+
+  server->on("/clonesequence", []() {
+    Serial.println("Connection received endpoint '/clonesequence'");
+    if (!securityCheck(server, user_id)) return;
+    int id = server->arg("id").toInt();
+    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+
+    DynamicJsonDocument docs(8192);
+    if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+      sendHomePage("Sequences file not found", "Error", 3);
+      return;
+    }
+    
+    File f = LittleFS.open("/sequences.json", "r");
+    if (!f) {
+      sendHomePage("Failed to open sequences file", "Error", 3);
+      return;
+    }
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      sendHomePage("Failed to parse sequences file", "Error", 3);
+      return;
+    }
+    
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    if (idx < 0 || idx >= static_cast<int>(arr.size())) {
+      sendHomePage("Sequence not found", "Error", 3);
+      return;
+    }
+    
+    // Clone the sequence
+    JsonObject original = arr[idx];
+    JsonObject clone = arr.createNestedObject();
+    
+    // Copy all fields
+    if (original.containsKey("name")) {
+      String origName = original["name"] | "";
+      clone["name"] = origName + " (copy)";
+    }
+    if (original.containsKey("trigger")) clone["trigger"] = original["trigger"];
+    if (original.containsKey("trigger_cmd_index")) clone["trigger_cmd_index"] = original["trigger_cmd_index"];
+    if (original.containsKey("trigger_time")) clone["trigger_time"] = original["trigger_time"];
+    if (original.containsKey("trigger_period")) clone["trigger_period"] = original["trigger_period"];
+    
+    // Copy elements
+    if (original.containsKey("elements") && original["elements"].is<JsonArray>()) {
+      JsonArray origElems = original["elements"].as<JsonArray>();
+      JsonArray cloneElems = clone.createNestedArray("elements");
+      for (size_t i = 0; i < origElems.size(); i++) {
+        JsonObject origEl = origElems[i];
+        JsonObject cloneEl = cloneElems.createNestedObject();
+        if (origEl.containsKey("action")) cloneEl["action"] = origEl["action"];
+        if (origEl.containsKey("value")) cloneEl["value"] = origEl["value"];
+        if (origEl.containsKey("cmd_index")) cloneEl["cmd_index"] = origEl["cmd_index"];
       }
     }
-    sendHomePage("Sequence not found", "Alert", 2);
+    
+    // Save
+    File wf = LittleFS.open("/sequences.json", "w");
+    if (wf) {
+      serializeJson(docs, wf);
+      wf.close();
+      server->sendHeader("Location","/sequences");
+      server->send(303,"text/plain","");
+    } else {
+      sendHomePage("Failed to save sequences file", "Error", 3);
+    }
   });
 
   server->on("/state", []() {
@@ -1745,6 +2257,10 @@ void setup() {
   irsend3.begin();
   irrecv.enableIRIn();
   Serial.println("IRRemoteESP8266 ready");
+  
+  // Trigger startup sequences after a short delay to ensure everything is initialized
+  delay(1000);
+  checkSequenceTriggers("startup");
 }
 
 String processJson(DynamicJsonDocument& root, int out) {
@@ -2126,8 +2642,15 @@ void sendHeader(int httpcode) {
     server->sendContent_P(("              <a>Power State <span class='badge'>" + currentState + "</span></a></li>\n").c_str());
   }
   server->sendContent_P("          </ul>\n");
-  server->sendContent_P("        </div>\n");
-  server->sendContent_P("      </div><hr />\n");
+      server->sendContent_P("        </div>\n");
+      server->sendContent_P("      </div>\n");
+      // Navigation buttons
+      server->sendContent_P("      <div class='row'>\n");
+      server->sendContent_P("        <div class='col-md-12'>\n");
+      server->sendContent_P("          <a class='btn btn-default' href='/commands'>Commands</a> ");
+      server->sendContent_P("          <a class='btn btn-default' href='/sequences'>Sequences</a>\n");
+      server->sendContent_P("        </div>\n");
+      server->sendContent_P("      </div><hr />\n");
 }
 
 
@@ -2667,6 +3190,46 @@ void irblast(String type, String dataStr, unsigned int len, int rdelay, int puls
   last_send.timestamp = now();
   last_send.valid = true;
 
+  // Check for on_transmit triggers - match using normalized string format (data:encoding:bits)
+  // This is more reliable than converting to uint64_t and avoids case/format issues
+  String transmittedData = dataStr;
+  String transmittedEncoding = type;
+  transmittedData.toUpperCase();
+  transmittedEncoding.toUpperCase();
+  String transmittedNormalized = transmittedData + ":" + transmittedEncoding + ":" + String(len);
+  
+  DynamicJsonDocument cmdDocs(4096);
+  if (LittleFS.exists("/commands.json")) {
+    File cf = LittleFS.open("/commands.json", "r");
+    if (cf) {
+      DeserializationError cerr = deserializeJson(cmdDocs, cf);
+      cf.close();
+      if (!cerr && cmdDocs.is<JsonArray>()) {
+        JsonArray carr = cmdDocs.as<JsonArray>();
+        for (size_t k = 0; k < carr.size(); k++) {
+          JsonObject cmd = carr[k];
+          String cmdData = cmd["data"] | "";
+          String cmdEncoding = cmd["encoding"] | "";
+          int cmdLength = cmd["length"] | 0;
+          
+          // Create normalized string for comparison (uppercase for case-insensitive comparison)
+          String cmdDataUpper = cmdData;
+          String cmdEncodingUpper = cmdEncoding;
+          cmdDataUpper.toUpperCase();
+          cmdEncodingUpper.toUpperCase();
+          String cmdNormalized = cmdDataUpper + ":" + cmdEncodingUpper + ":" + String(cmdLength);
+          
+          // Match using normalized string format (case-insensitive)
+          if (transmittedNormalized == cmdNormalized) {
+            Serial.println(String("on_transmit trigger: matched command index ") + String(k) + " (" + cmdNormalized + ")");
+            checkSequenceTriggers("on_transmit", k);
+            break;
+          }
+        }
+      }
+    }
+  }
+
   resetReceive();
 }
 
@@ -2827,6 +3390,129 @@ void loop() {
   ArduinoOTA.handle();
 #endif
   server->handleClient();
+  
+  // Process running sequences (non-blocking)
+  processSequences();
+  
+  // Check time-based triggers (time_of_day and periodical)
+  static unsigned long lastTriggerCheck = 0;
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastTriggerCheck > 1000) { // Check every second
+    lastTriggerCheck = currentMillis;
+    
+    if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+      // Skip trigger check if file system not available
+    } else {
+      DynamicJsonDocument docs(8192);
+      File f = LittleFS.open("/sequences.json", "r");
+      if (f) {
+        DeserializationError err = deserializeJson(docs, f);
+        f.close();
+        if (!err && docs.is<JsonArray>()) {
+          JsonArray arr = docs.as<JsonArray>();
+          for (size_t i = 0; i < arr.size(); i++) {
+            JsonObject seq = arr[i];
+            String trigger = seq["trigger"] | "";
+            
+            // Check periodical triggers
+            if (trigger == "periodical") {
+              int period = seq["trigger_period"] | 0;
+              if (period > 0) {
+                // Find or create sequence state for tracking periodic triggers
+                bool found = false;
+                SequenceState* trackingState = nullptr;
+                for (size_t j = 0; j < sequenceStates.size(); j++) {
+                  if (sequenceStates[j].sequenceIndex == static_cast<int>(i) && 
+                      sequenceStates[j].state == "waiting") {
+                    // Found waiting state used for tracking
+                    trackingState = &sequenceStates[j];
+                    found = true;
+                    break;
+                  }
+                }
+                if (!found) {
+                  // First time, create waiting state for tracking
+                  SequenceState state;
+                  state.sequenceIndex = i;
+                  state.lastPeriodicTrigger = currentMillis;
+                  state.state = "waiting";
+                  sequenceStates.push_back(state);
+                  trackingState = &sequenceStates[sequenceStates.size() - 1];
+                }
+                
+                // Check if it's time to trigger
+                if (trackingState && currentMillis - trackingState->lastPeriodicTrigger >= (unsigned long)(period * 1000)) {
+                  trackingState->lastPeriodicTrigger = currentMillis;
+                  startSequence(i); // This will create a separate running state
+                }
+              }
+            }
+            
+            // Check time_of_day triggers
+            if (trigger == "time_of_day" && getTime) {
+              String triggerTime = seq["trigger_time"] | "";
+              if (triggerTime.length() >= 5) { // Format: "HH:MM"
+                int triggerHour = triggerTime.substring(0, 2).toInt();
+                int triggerMinute = triggerTime.substring(3, 5).toInt();
+                time_t currentTime = ::now(); // Use :: to explicitly call TimeLib function
+                if (currentTime > 0) { // Only if time is valid
+                  int currentHour = ::hour(currentTime); // Use :: to explicitly call TimeLib function
+                  int currentMinute = ::minute(currentTime); // Use :: to explicitly call TimeLib function
+                  
+                  // Check if it's the right time (within 1 minute window)
+                  if (currentHour == triggerHour && currentMinute == triggerMinute) {
+                    // Check if we already triggered in this minute
+                    bool alreadyTriggered = false;
+                    for (size_t j = 0; j < sequenceStates.size(); j++) {
+                      if (sequenceStates[j].sequenceIndex == static_cast<int>(i) &&
+                          sequenceStates[j].startupTriggered) {
+                        // Check if last trigger was in the same minute
+                        time_t lastTriggerTime = (time_t)(sequenceStates[j].lastPeriodicTrigger);
+                        if (lastTriggerTime > 0 && 
+                            ::hour(lastTriggerTime) == currentHour &&
+                            ::minute(lastTriggerTime) == currentMinute &&
+                            ::day(currentTime) == ::day(lastTriggerTime) &&
+                            ::month(currentTime) == ::month(lastTriggerTime) &&
+                            ::year(currentTime) == ::year(lastTriggerTime)) {
+                          alreadyTriggered = true;
+                        } else {
+                          sequenceStates[j].startupTriggered = false;
+                        }
+                        break;
+                      }
+                    }
+                    if (!alreadyTriggered) {
+                      startSequence(i);
+                      // Mark as triggered
+                      bool found = false;
+                      for (size_t j = 0; j < sequenceStates.size(); j++) {
+                        if (sequenceStates[j].sequenceIndex == static_cast<int>(i)) {
+                          sequenceStates[j].startupTriggered = true;
+                          sequenceStates[j].lastPeriodicTrigger = (unsigned long)currentTime;
+                          found = true;
+                          break;
+                        }
+                      }
+                      if (!found) {
+                        // Create waiting state for tracking
+                        SequenceState state;
+                        state.sequenceIndex = i;
+                        state.startupTriggered = true;
+                        state.lastPeriodicTrigger = (unsigned long)currentTime;
+                        state.state = "waiting";
+                        sequenceStates.push_back(state);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  
   decode_results  results;                                        // Somewhere to store the results
 
   if (irrecv.decode(&results) && !holdReceive) {                  // Grab an IR code
@@ -2840,8 +3526,50 @@ void loop() {
 #endif
     copyCode(last_recv, last_recv_2);                             // Pass
     cvrtCode(last_recv, &results);                                // Store the results
-    last_recv.timestamp = now();                                  // Set the new update time
+    last_recv.timestamp = ::now();                                  // Set the new update time (use :: to call TimeLib function)
     last_recv.valid = true;
+    
+    // Check for on_receive triggers - match using normalized string format (data:encoding:bits)
+    // This is more reliable than converting to uint64_t and avoids case/format issues
+    // Create normalized string for received code (uppercase for case-insensitive comparison)
+    String receivedData = String(last_recv.data);
+    String receivedEncoding = String(last_recv.encoding);
+    receivedData.toUpperCase();
+    receivedEncoding.toUpperCase();
+    String receivedNormalized = receivedData + ":" + receivedEncoding + ":" + String(last_recv.bits);
+    
+    DynamicJsonDocument cmdDocs(4096);
+    if (LittleFS.exists("/commands.json")) {
+      File cf = LittleFS.open("/commands.json", "r");
+      if (cf) {
+        DeserializationError cerr = deserializeJson(cmdDocs, cf);
+        cf.close();
+        if (!cerr && cmdDocs.is<JsonArray>()) {
+          JsonArray carr = cmdDocs.as<JsonArray>();
+          for (size_t k = 0; k < carr.size(); k++) {
+            JsonObject cmd = carr[k];
+            String cmdData = cmd["data"] | "";
+            String cmdEncoding = cmd["encoding"] | "";
+            int cmdLength = cmd["length"] | 0;
+            
+            // Create normalized string for comparison (uppercase for case-insensitive comparison)
+            String cmdDataUpper = cmdData;
+            String cmdEncodingUpper = cmdEncoding;
+            cmdDataUpper.toUpperCase();
+            cmdEncodingUpper.toUpperCase();
+            String cmdNormalized = cmdDataUpper + ":" + cmdEncodingUpper + ":" + String(cmdLength);
+            
+            // Match using normalized string format (case-insensitive)
+            if (receivedNormalized == cmdNormalized) {
+              Serial.println(String("on_receive trigger: matched command index ") + String(k) + " (" + cmdNormalized + ")");
+              checkSequenceTriggers("on_receive", k);
+              break;
+            }
+          }
+        }
+      }
+    }
+    
     Serial.println("");                                           // Blank line between entries
     irrecv.resume();                                              // Prepare for the next value
     digitalWrite(ledpin, LOW);                                    // Turn on the LED for 0.5 seconds
