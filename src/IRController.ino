@@ -1557,7 +1557,18 @@ void setup() {
     DynamicJsonDocument docs(4096);
     server->sendHeader("Content-Type", "text/html");
     sendHeader(200);
-    server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Saved Commands</h2>");
+  server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Saved Commands</h2>");
+
+  // Optional status alert (for redirects back to this page)
+  if (server->hasArg("status")) {
+    String status = server->arg("status");
+    String kind = server->hasArg("kind") ? server->arg("kind") : "info";
+    const char* alertClass = "alert-info";
+    if (kind == "success") alertClass = "alert-success";
+    else if (kind == "error" || kind == "alert") alertClass = "alert-danger";
+    server->sendContent((String("<div class='alert ") + alertClass + "' role='alert'>" + status + "</div>").c_str());
+  }
+
     if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
       File f = LittleFS.open("/commands.json","r");
       if (f) {
@@ -1574,7 +1585,7 @@ void setup() {
             String name = v["name"] | "";
             String enc = v["encoding"] | "";
             server->sendContent((String("<tr><td>") + String(i+1) + "</td><td>" + name + "</td><td>" + enc + "</td><td>" +
-                                String("<a class='btn btn-success' href='/sendcommand?id=") + String(i+1) + "'>Send</a> " +
+                                String("<a class='btn btn-success' href='/sendcommand?id=") + String(i+1) + "&from=commands'>Send</a> " +
                                 String("<a class='btn btn-primary' href='/editcommand?id=") + String(i+1) + "'>Edit</a> " +
                                 String("<a class='btn btn-danger' href='/deletecommand?id=") + String(i+1) + "' onclick='return confirm(" + String("\"Delete this command?\"") + ")'>Delete</a>" +
                                 String("</td></tr>" ) ).c_str());
@@ -1732,45 +1743,85 @@ void setup() {
             cmd["data"] = server->arg("data");
             cmd["encoding"] = server->arg("encoding");
             cmd["length"] = server->hasArg("length") ? server->arg("length").toInt() : 0;
-            if (LittleFS.begin()) { File wf = LittleFS.open("/commands.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
-            sendHomePage("Command updated","Success",1);
+            if (LittleFS.begin()) {
+              File wf = LittleFS.open("/commands.json","w");
+              if (wf) { serializeJson(docs,wf); wf.close(); }
+            }
+            // After updating, go back to the commands list with a success message
+            server->sendHeader("Location", "/commands?status=Command%20updated&kind=success");
+            server->send(303, "text/plain", "");
             return;
           }
         }
       }
     }
-    sendHomePage("Failed to update command","Alert",2);
+    // On failure, return to commands list with an error message
+    server->sendHeader("Location", "/commands?status=Failed%20to%20update%20command&kind=error");
+    server->send(303, "text/plain", "");
   });
 
   server->on("/deletecommand", []() {
     Serial.println("Connection received endpoint '/deletecommand'");
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt();
-    if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
-    DynamicJsonDocument docs(4096);
-    bool changed = false;
-    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
-      File f = LittleFS.open("/commands.json","r");
-      if (f) {
-        size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(docs, buf.get());
-        f.close();
-        if (!err && docs.is<JsonArray>()) {
-          JsonArray arr = docs.as<JsonArray>();
-          int idx = id - 1;
-          if (idx >=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed = true; }
-        }
-      }
+    if (id <= 0) {
+      server->sendHeader("Location", "/commands?status=Invalid%20command%20id&kind=error");
+      server->send(303, "text/plain", "");
+      return;
     }
+
+    if (!LittleFS.begin() || !LittleFS.exists("/commands.json")) {
+      server->sendHeader("Location", "/commands?status=Commands%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+
+    // Open once to determine file size for JSON capacity
+    File f = LittleFS.open("/commands.json","r");
+    if (!f) {
+      server->sendHeader("Location", "/commands?status=Failed%20to%20open%20commands%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096; // cap at 4KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      server->sendHeader("Location", "/commands?status=Invalid%20commands%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    bool changed = false;
+    if (idx >= 0 && idx < static_cast<int>(arr.size())) {
+      arr.remove(idx);
+      changed = true;
+    }
+
     if (changed && LittleFS.begin()) {
       JsonArray narr = docs.as<JsonArray>();
-      if (narr.size() == 0) { if (LittleFS.exists("/commands.json")) LittleFS.remove("/commands.json"); }
-      else { File wf = LittleFS.open("/commands.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } }
+      if (narr.size() == 0) {
+        if (LittleFS.exists("/commands.json")) LittleFS.remove("/commands.json");
+      } else {
+        File wf = LittleFS.open("/commands.json","w");
+        if (wf) { serializeJson(docs,wf); wf.close(); }
+      }
     }
-    if (changed) { server->sendHeader("Location","/commands"); server->send(303,"text/plain",""); }
-    else sendHomePage("Command not found","Alert",2);
+
+    if (changed) {
+      server->sendHeader("Location", "/commands?status=Command%20deleted&kind=success");
+      server->send(303, "text/plain", "");
+    } else {
+      server->sendHeader("Location", "/commands?status=Command%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+    }
   });
 
   server->on("/sendcommand", []() {
@@ -1825,16 +1876,21 @@ void setup() {
     
     Serial.println(String("Sending saved command '") + cname + "' (index " + String(id) + ")");
     
-    if (simple) {
-      sendCorsHeaders();
-      server->send(200, "text/plain", "Success, code sent");
-    }
-    
     // Send the command
     // Note: irblast() will automatically check for on_transmit triggers, so we don't need to call checkSequenceTriggers here
     irblast(encoding, data, length, rdelay, pulse, pdelay, repeat, addr, pickIRsend(out));
-    
-    if (!simple) {
+
+    // If called from the commands list, redirect back there with a status instead of showing the home page
+    if (!simple && server->hasArg("from") && server->arg("from") == "commands") {
+      server->sendHeader("Location", "/commands?status=Command%20sent&kind=success");
+      server->send(303, "text/plain", "");
+      return;
+    }
+
+    if (simple) {
+      sendCorsHeaders();
+      server->send(200, "text/plain", "Success, code sent");
+    } else {
       sendHomePage(String("Command '") + cname + "' sent", "Success", 1);
     }
   });
@@ -1852,6 +1908,17 @@ void setup() {
 
     sendHeader(200);
     server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Sequences</h2>");
+
+    // Optional status alert (similar to /commands)
+    if (server->hasArg("status")) {
+      String status = server->arg("status");
+      String kind = server->hasArg("kind") ? server->arg("kind") : "info";
+      const char* alertClass = "alert-info";
+      if (kind == "success") alertClass = "alert-success";
+      else if (kind == "error" || kind == "alert") alertClass = "alert-danger";
+      server->sendContent((String("<div class='alert ") + alertClass + "' role='alert'>" + status + "</div>").c_str());
+    }
+
     server->sendContent_P("<a class='btn btn-primary' href='/sequences?add=1'>Add New Sequence</a><br/><br/>");
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json","r");
@@ -1919,18 +1986,32 @@ void setup() {
     String trigger = server->arg("trigger");
     int original_id = server->hasArg("original_id") ? server->arg("original_id").toInt() : 0;
 
-    DynamicJsonDocument docs(8192);
-    JsonArray arr = docs.to<JsonArray>();
+    // Load existing sequences with dynamic JSON capacity based on file size
+    DynamicJsonDocument docs(2048); // default small doc; may be resized below
+    JsonArray arr = docs.to<JsonArray>();  // default to empty array
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json","r");
       if (f) {
-        DeserializationError err = deserializeJson(docs, f);
+        size_t size = f.size();
+        size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+        size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096; // cap at 4KB
+        if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+        DynamicJsonDocument tmp(docCapacity);
+        DeserializationError err = deserializeJson(tmp, f);
         f.close();
-        if (!err && docs.is<JsonArray>()) {
+        if (!err && tmp.is<JsonArray>()) {
+          // Move parsed array into docs to keep a single owning document
+          docs.clear();
+          docs.set(tmp);
           arr = docs.as<JsonArray>();
         } else {
+          // If file is corrupt, start fresh with an empty array instead of writing garbage
           docs.clear();
           arr = docs.to<JsonArray>();
+          Serial.print("savesequence: sequences.json parse error, resetting: ");
+          if (err) Serial.println(err.c_str());
+          else Serial.println("not an array");
         }
       }
     }
@@ -2014,31 +2095,85 @@ void setup() {
 
     if (LittleFS.begin()) {
       File wf = LittleFS.open("/sequences.json","w");
-      if (wf) { serializeJson(docs,wf); wf.close(); }
+      if (wf) {
+        serializeJson(docs,wf);
+        wf.close();
+      }
     }
-    server->sendHeader("Location","/sequences");
+    // Redirect back to sequences list with a status banner
+    server->sendHeader("Location","/sequences?status=Sequence%20saved&kind=success");
     server->send(303,"text/plain","");
   });
 
   server->on("/deletesequence", []() {
     Serial.println("Connection received endpoint '/deletesequence'");
     if (!securityCheck(server, user_id)) return;
-    int id = server->arg("id").toInt(); if (id<=0) { sendHomePage("Invalid id","Error",3); return; }
-    DynamicJsonDocument docs(8192); bool changed=false;
-    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
-      File f = LittleFS.open("/sequences.json","r");
-      if (f) {
-        DeserializationError err = deserializeJson(docs, f);
-        f.close();
-        if (!err && docs.is<JsonArray>()) {
-          JsonArray arr = docs.as<JsonArray>();
-          int idx = id-1;
-          if (idx>=0 && idx < static_cast<int>(arr.size())) { arr.remove(idx); changed=true; }
-        }
+    int id = server->arg("id").toInt();
+    if (id <= 0) {
+      server->sendHeader("Location", "/sequences?status=Invalid%20sequence%20id&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+      server->sendHeader("Location", "/sequences?status=Sequences%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    File f = LittleFS.open("/sequences.json", "r");
+    if (!f) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2);
+    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096;
+    if (docCapacity < 1024) docCapacity = 1024;
+    
+    DynamicJsonDocument docs(docCapacity);
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    
+    if (err || !docs.is<JsonArray>()) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20parse%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    if (idx < 0 || idx >= static_cast<int>(arr.size())) {
+      server->sendHeader("Location", "/sequences?status=Sequence%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    // Also stop the sequence if it's running
+    stopSequence(idx);
+    
+    arr.remove(idx);
+    
+    if (arr.size() == 0) {
+      if (LittleFS.exists("/sequences.json")) {
+        LittleFS.remove("/sequences.json");
+      }
+    } else {
+      File wf = LittleFS.open("/sequences.json", "w");
+      if (wf) {
+        serializeJson(docs, wf);
+        wf.close();
+      } else {
+        server->sendHeader("Location", "/sequences?status=Failed%20to%20save%20sequences%20file&kind=error");
+        server->send(303, "text/plain", "");
+        return;
       }
     }
-    if (changed && LittleFS.begin()) { JsonArray narr = docs.as<JsonArray>(); if (narr.size()==0) { if (LittleFS.exists("/sequences.json")) LittleFS.remove("/sequences.json"); } else { File wf = LittleFS.open("/sequences.json","w"); if (wf) { serializeJson(docs,wf); wf.close(); } } }
-    if (changed) { server->sendHeader("Location","/sequences"); server->send(303,"text/plain",""); } else sendHomePage("Sequence not found","Alert",2);
+    
+    server->sendHeader("Location", "/sequences?status=Sequence%20deleted&kind=success");
+    server->send(303, "text/plain", "");
   });
 
   // Optional: dump sequences.json for debugging
@@ -2067,39 +2202,141 @@ void setup() {
     Serial.println("Connection received endpoint '/runsequence'");
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt();
-    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+    if (id <= 0) {
+      server->sendHeader("Location", "/sequences?status=Invalid%20sequence%20id&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
 
     int sequenceIndex = id - 1; // Convert 1-based to 0-based index
+    // Check if sequence exists
+    if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+      server->sendHeader("Location", "/sequences?status=Sequences%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    DynamicJsonDocument docs(2048);
+    File f = LittleFS.open("/sequences.json", "r");
+    if (!f) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20parse%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    JsonArray arr = docs.as<JsonArray>();
+    if (sequenceIndex < 0 || sequenceIndex >= static_cast<int>(arr.size())) {
+      server->sendHeader("Location", "/sequences?status=Sequence%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
     // "Run" forces a new execution - stop any existing instance first
     stopSequence(sequenceIndex);
     startSequence(sequenceIndex);
-    server->sendHeader("Location","/sequences");
-    server->send(303,"text/plain","");
+    server->sendHeader("Location", "/sequences?status=Sequence%20started&kind=success");
+    server->send(303, "text/plain", "");
   });
 
   server->on("/startsequence", []() {
     Serial.println("Connection received endpoint '/startsequence'");
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt();
-    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+    if (id <= 0) {
+      server->sendHeader("Location", "/sequences?status=Invalid%20sequence%20id&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
 
     int sequenceIndex = id - 1;
+    // Check if sequence exists and get its name
+    if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
+      server->sendHeader("Location", "/sequences?status=Sequences%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    DynamicJsonDocument docs(2048);
+    File f = LittleFS.open("/sequences.json", "r");
+    if (!f) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20parse%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    JsonArray arr = docs.as<JsonArray>();
+    if (sequenceIndex < 0 || sequenceIndex >= static_cast<int>(arr.size())) {
+      server->sendHeader("Location", "/sequences?status=Sequence%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    // Check if already running
+    bool alreadyRunning = false;
+    for (size_t i = 0; i < sequenceStates.size(); i++) {
+      if (sequenceStates[i].sequenceIndex == sequenceIndex && 
+          sequenceStates[i].state == "running") {
+        alreadyRunning = true;
+        break;
+      }
+    }
+    
+    if (alreadyRunning) {
+      server->sendHeader("Location", "/sequences?status=Sequence%20already%20running&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
     // "Start" only starts if not already running (startSequence checks this)
-    startSequence(sequenceIndex);
-    server->sendHeader("Location","/sequences");
-    server->send(303,"text/plain","");
+    JsonObject seq = arr[sequenceIndex];
+    String seqName = seq["name"] | "";
+    startSequence(sequenceIndex, seqName);
+    server->sendHeader("Location", "/sequences?status=Sequence%20started&kind=success");
+    server->send(303, "text/plain", "");
   });
 
   server->on("/stopsequence", []() {
     Serial.println("Connection received endpoint '/stopsequence'");
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt();
-    if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
+    if (id <= 0) {
+      server->sendHeader("Location", "/sequences?status=Invalid%20sequence%20id&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
 
     int sequenceIndex = id - 1;
+    bool wasRunning = false;
+    for (size_t i = 0; i < sequenceStates.size(); i++) {
+      if (sequenceStates[i].sequenceIndex == sequenceIndex && 
+          sequenceStates[i].state == "running") {
+        wasRunning = true;
+        break;
+      }
+    }
+    
     stopSequence(sequenceIndex);
-    server->sendHeader("Location","/sequences");
-    server->send(303,"text/plain","");
+    
+    if (wasRunning) {
+      server->sendHeader("Location", "/sequences?status=Sequence%20stopped&kind=success");
+    } else {
+      server->sendHeader("Location", "/sequences?status=Sequence%20was%20not%20running&kind=error");
+    }
+    server->send(303, "text/plain", "");
   });
 
   server->on("/clonesequence", []() {
@@ -2108,28 +2345,38 @@ void setup() {
     int id = server->arg("id").toInt();
     if (id <= 0) { sendHomePage("Invalid id", "Error", 3); return; }
 
-    DynamicJsonDocument docs(8192);
     if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
-      sendHomePage("Sequences file not found", "Error", 3);
+      server->sendHeader("Location", "/sequences?status=Sequences%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
       return;
     }
     
     File f = LittleFS.open("/sequences.json", "r");
     if (!f) {
-      sendHomePage("Failed to open sequences file", "Error", 3);
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
       return;
     }
+    
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2);
+    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096;
+    if (docCapacity < 1024) docCapacity = 1024;
+    
+    DynamicJsonDocument docs(docCapacity);
     DeserializationError err = deserializeJson(docs, f);
     f.close();
     if (err || !docs.is<JsonArray>()) {
-      sendHomePage("Failed to parse sequences file", "Error", 3);
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20parse%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
       return;
     }
     
     JsonArray arr = docs.as<JsonArray>();
     int idx = id - 1;
     if (idx < 0 || idx >= static_cast<int>(arr.size())) {
-      sendHomePage("Sequence not found", "Error", 3);
+      server->sendHeader("Location", "/sequences?status=Sequence%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
       return;
     }
     
@@ -2165,10 +2412,11 @@ void setup() {
     if (wf) {
       serializeJson(docs, wf);
       wf.close();
-      server->sendHeader("Location","/sequences");
-      server->send(303,"text/plain","");
+      server->sendHeader("Location", "/sequences?status=Sequence%20cloned&kind=success");
+      server->send(303, "text/plain", "");
     } else {
-      sendHomePage("Failed to save sequences file", "Error", 3);
+      server->sendHeader("Location", "/sequences?status=Failed%20to%20save%20sequences%20file&kind=error");
+      server->send(303, "text/plain", "");
     }
   });
 
