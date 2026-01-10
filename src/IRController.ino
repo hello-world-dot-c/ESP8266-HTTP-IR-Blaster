@@ -3,9 +3,12 @@
 #include <IRrecv.h>
 #include <IRutils.h>
 #include <ESP8266WiFi.h>
+#if useWiFiManager == 1
 #include <WiFiManager.h>
+#endif
 #include <ESP8266HTTPClient.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266Ping.h>
 #include <ArduinoJson.h>
 #include <Ticker.h>
 #include <TimeLib.h>
@@ -17,19 +20,33 @@
 //+=============================================================================
 // #define enabledMQTT 0                                       // Enable MQTT; this disables lots of other code as the MQTT client is very memory intensive
 
-const bool enableMDNSServices = true;                          // Use mDNS services, must be enabled for ArduinoOTA
+// Feature flags - set to 0 to disable features and save memory
+// Note: These use #define for compile-time optimization
+#ifndef useWiFiManager
+#define useWiFiManager 0                                       // Use WiFiManager library (0 = use serial prompt, saves ~15-20KB)
+#endif
+#ifndef enableMDNSServices
+#define enableMDNSServices 1                                   // Use mDNS services, must be enabled for ArduinoOTA (saves ~2-3KB if 0)
+#endif
 const bool bypassLocalAuth = true;                             // Allow local traffic to bypass HMAC check
-const bool getExternalIP = true;                               // Set to false to disable querying external IP
+#ifndef getExternalIP
+#define getExternalIP 0                                        // Set to 0 to disable querying external IP (saves ~2-3KB)
+#endif
 
-const bool getTime = true;                                     // Set to false to disable querying for the time
-const int timeZone = -5;                                       // Timezone (-5 is EST)
+#ifndef getTime
+#define getTime 1                                              // Set to 0 to disable querying for the time (saves ~3-4KB)
+#endif
+int timeZone = -5;                                             // Timezone (-5 is EST, configurable)
+int pingInterval = 30;                                        // Ping check interval in seconds (configurable, default 30)
 
 const bool toggleRC = true;                                    // Toggle RC signals every other transmission
 
 const uint16 packetSize = 2048;                                // Size of the JSON array to decode incoming commands
 const unsigned int captureBufSize = 1024;                      // Size of the IR capture buffer.
 
-const bool monitorState = true;                                // Monitor device state using external USB power detection
+#ifndef monitorState
+#define monitorState 1                                         // Monitor device state using external USB power detection (saves ~1KB if 0)
+#endif
 const char* stateKey = "state";                                // Key to use for state power reporting
 
 const bool mqtt_publish = true;                               // Publish MQTT device state
@@ -129,9 +146,40 @@ time_t timeAuthError = 0;
 bool externalIPError = false;
 bool userIDError = false;
 
-// Shared JSON document for lightweight sequence trigger checks to avoid
-// repeated heap allocations and large stack usage in checkSequenceTriggers.
-static StaticJsonDocument<1024> sequenceTriggerDocs;
+// Note: checkSequenceTriggers now uses dynamic allocation based on file size
+// to handle sequences with many steps. The static buffer was too small (1024 bytes).
+
+// Forward declarations
+void lostWifiCallback(const WiFiEventStationModeDisconnected& evt);
+String epochToString(time_t timenow);
+String formatEpochISO(time_t timenow);
+bool allowLocalBypass(IPAddress clientIP);
+String bin2hex(const uint8_t* bin, const int length);
+bool securityCheck(ESP8266WebServer* server, char* user_id);
+void sendCorsHeaders();
+void sendHeader();
+void sendHeader(int httpcode);
+void sendFooter();
+void sendHomePage();
+void sendHomePage(String message, String header);
+void sendHomePage(String message, String header, int type);
+void sendHomePage(String message, String header, int type, int httpcode);
+void readState();
+void eraseDeviceStates();
+String processJson(DynamicJsonDocument& root, int out);
+IRsend pickIRsend(int out);
+void irblast(String type, String dataStr, unsigned int len, int rdelay, int pulse, int pdelay, int repeat, long address, IRsend irsend);
+void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int pdelay, int repeat, IRsend irsend, int duty);
+void pronto(JsonArray &pronto, int rdelay, int pulse, int pdelay, int repeat, IRsend irsend);
+int rokuCommand(String ip, String data, int repeat, int rdelay);
+void roomba_send(int code, int pulse, int pdelay, IRsend irsend);
+String getValue(String data, char separator, int index);
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
+time_t getNtpTime();
+void sendNTPpacket(IPAddress &address);
+#endif
+bool validEPOCH(time_t timenow, const char* source = nullptr);
+bool validateHMAC(String epid, String mid, String timestamp, String signature, IPAddress clientIP);
 
 class Code {
   public:
@@ -161,10 +209,12 @@ struct SequenceState {
 std::vector<SequenceState> sequenceStates;
 
 // Declare prototypes
+void initCodeArrays();
 void sendCodePage(Code selCode);
 void sendCodePage(Code selCode, int httpcode);
 void cvrtCode(Code& codeData, decode_results *results);
-void copyCode (Code& c1, Code& c2); 
+void copyCode (Code& c1, Code& c2);
+void shiftCodeArray(Code* arr, int size); 
 void sendSequenceForm(int editId);
 void processSequences();
 void startSequence(int sequenceIndex);
@@ -172,27 +222,657 @@ void startSequence(int sequenceIndex, String sequenceName);
 void stopSequence(int sequenceIndex);
 void checkSequenceTriggers(String triggerType, int cmdIndex = -1);
 
-Code last_recv;
-Code last_recv_2;
-Code last_send;
-Code last_send_2;
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-Code last_recv_3;
-Code last_recv_4;
-Code last_recv_5;
-Code last_send_3;
-Code last_send_4;
-Code last_send_5;
-#endif
+// Arrays to store received and transmitted codes (individually configurable)
+// Reduced defaults to minimize memory usage during startup
+const int MAX_RECEIVED_HISTORY = 10;    // Number of received codes to store
+const int MAX_TRANSMITTED_HISTORY = 10; // Number of transmitted codes to store
+Code last_recv[MAX_RECEIVED_HISTORY];
+Code last_send[MAX_TRANSMITTED_HISTORY];
 
+// Initialize Code arrays (call this after WiFi setup to avoid memory issues)
+// Note: String members (raw) are initialized to empty by default, no need to set them
+void initCodeArrays() {
+  // Initialize received codes array - only set what's necessary
+  for (int i = 0; i < MAX_RECEIVED_HISTORY; i++) {
+    last_recv[i].valid = false;
+    last_recv[i].bits = 0;
+    last_recv[i].timestamp = 0;
+    // Don't initialize String raw - it's already empty by default and avoids heap allocation
+    last_recv[i].data[0] = '\0';
+    last_recv[i].encoding[0] = '\0';
+    last_recv[i].address[0] = '\0';
+    last_recv[i].command[0] = '\0';
+  }
+  // Initialize transmitted codes array - only set what's necessary
+  for (int i = 0; i < MAX_TRANSMITTED_HISTORY; i++) {
+    last_send[i].valid = false;
+    last_send[i].bits = 0;
+    last_send[i].timestamp = 0;
+    // Don't initialize String raw - it's already empty by default and avoids heap allocation
+    last_send[i].data[0] = '\0';
+    last_send[i].encoding[0] = '\0';
+    last_send[i].address[0] = '\0';
+    last_send[i].command[0] = '\0';
+  }
+}
 
 //+=============================================================================
 // Callback notifying us of the need to save config
 //
+#if useWiFiManager == 1
 void saveConfigCallback () {
   Serial.println("Should save config");
   shouldSaveConfig = true;
 }
+#endif
+
+//+=============================================================================
+// Serial WiFi setup - prompts for credentials via serial if key pressed
+// Returns true if WiFi connected, false otherwise
+//
+#if useWiFiManager == 0
+String readSerialLine(unsigned long timeout = 10000) {
+  // Clear any leftover characters from the buffer first
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      // If we immediately see a newline, return empty (user pressed Enter to skip)
+      return "";
+    }
+    // Discard any other characters
+  }
+  
+  String line = "";
+  unsigned long startTime = millis();
+  
+  while (millis() - startTime < timeout) {
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == '\n' || c == '\r') {
+        // Consume the newline and any following newline characters
+        // Consume any remaining \r or \n characters (Windows sends \r\n)
+        while (Serial.available()) {
+          char next = Serial.peek();
+          if (next == '\n' || next == '\r') {
+            Serial.read(); // Consume it
+          } else {
+            break;
+          }
+        }
+        return line; // Return what we have so far
+      } else if (c >= 32 && c < 127) { // Printable ASCII
+        line += c;
+        Serial.print(c); // Echo
+      }
+    }
+    yield();
+  }
+  return line;
+}
+
+bool setupWifiSerial(bool resetConf) {
+  Serial.println("\n=== WiFi Setup ===");
+  
+  // Load existing config
+  yield(); // Prevent watchdog reset
+  if (LittleFS.begin()) {
+    Serial.println("Mounted file system");
+    yield();
+    if (LittleFS.exists("/config.json")) {
+      Serial.println("Reading config file");
+      yield();
+      File configFile = LittleFS.open("/config.json", "r");
+      if (configFile) {
+        Serial.println("Opened config file");
+        yield();
+        size_t size = configFile.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        configFile.readBytes(buf.get(), size);
+        configFile.close();
+        yield();
+        
+        // Use JSON document sized appropriately for config file
+        DynamicJsonDocument json(512);  // Increased to ensure all values are loaded
+        DeserializationError error = deserializeJson(json, buf.get());
+        buf.reset();  // Free buffer immediately
+        yield();
+        
+        if (!error) {
+          Serial.println("Parsed json");
+          yield();
+          
+          // Extract all values quickly in batches to minimize stack pressure
+          // Group operations to reduce function call overhead
+          if (json.containsKey("hostname")) {
+            strncpy(host_name, json["hostname"], 20);
+            Serial.print("Loaded hostname: ");
+            Serial.println(host_name);
+          }
+          if (json.containsKey("passcode")) strncpy(passcode, json["passcode"], 20);
+          if (json.containsKey("mqtt_host")) strncpy(mqtt_host, json["mqtt_host"], 100);
+          if (json.containsKey("mqtt_port_str")) {
+            strncpy(mqtt_port_str, json["mqtt_port_str"], 6);
+            mqtt_port = atoi(json["mqtt_port_str"]);
+          }
+          yield();
+          
+          if (json.containsKey("mqtt_user")) strncpy(mqtt_user, json["mqtt_user"], 20);
+          if (json.containsKey("mqtt_pass")) strncpy(mqtt_pass, json["mqtt_pass"], 20);
+          if (json.containsKey("user_id")) strncpy(user_id, json["user_id"], 60);
+          if (json.containsKey("port_str")) {
+            strncpy(port_str, json["port_str"], 6);
+            port = atoi(json["port_str"]);
+          }
+          yield();
+          
+          if (json.containsKey("ip")) strncpy(static_ip, json["ip"], 16);
+          if (json.containsKey("gw")) strncpy(static_gw, json["gw"], 16);
+          if (json.containsKey("sn")) strncpy(static_sn, json["sn"], 16);
+          if (json.containsKey("dns")) strncpy(static_dns, json["dns"], 16);
+          if (json.containsKey("timezone")) {
+            timeZone = json["timezone"];
+            Serial.print("Loaded timezone: ");
+            Serial.println(timeZone);
+          }
+          if (json.containsKey("ping_interval")) {
+            pingInterval = json["ping_interval"];
+            Serial.print("Loaded ping_interval: ");
+            Serial.println(pingInterval);
+          }
+        } else {
+          Serial.print("Error parsing config.json: ");
+          Serial.println(error.c_str());
+        }
+        
+        // Clear JSON document immediately
+        json.clear();
+        yield();
+      }
+    }
+  }
+  
+  // Check for WiFi credentials in separate file
+  String wifiSSID = "";
+  String wifiPassword = "";
+  bool wifiConfigChanged = false;
+  
+  yield(); // Prevent watchdog reset
+  if (LittleFS.exists("/wifi.json")) {
+    File wifiFile = LittleFS.open("/wifi.json", "r");
+    if (wifiFile) {
+      DynamicJsonDocument wifiJson(256);
+      deserializeJson(wifiJson, wifiFile);
+      wifiFile.close();
+      yield();
+      wifiSSID = wifiJson["ssid"] | "";
+      wifiPassword = wifiJson["password"] | "";
+      wifiJson.clear(); // Free memory immediately
+      yield();
+    }
+  }
+  
+  // Wait 1 second for keypress
+  Serial.print("\nPress any key within 1 second to configure settings (or wait to use existing)... ");
+  unsigned long startWait = millis();
+  bool keyPressed = false;
+  while (millis() - startWait < 1000) {
+    if (Serial.available()) {
+      keyPressed = true;
+      // Clear buffer completely, including any newlines
+      while (Serial.available()) {
+        Serial.read(); // Discard all characters including newlines
+      }
+      // Small delay to ensure buffer is fully cleared
+      delay(50);
+      // Clear again to catch any late-arriving characters
+      while (Serial.available()) Serial.read();
+      break;
+    }
+    yield();
+  }
+  
+  if (keyPressed) {
+    Serial.println("\n=== Configuration Mode ===");
+    Serial.println("Press Enter to keep current value, or enter new value");
+    Serial.println();
+    
+    // Clear buffer one more time before starting prompts
+    delay(100);
+    while (Serial.available()) Serial.read();
+    
+    // WiFi SSID configuration
+    Serial.print("WiFi SSID");
+    if (wifiSSID.length() > 0) {
+      Serial.print(" (current: " + wifiSSID + ")");
+    }
+    Serial.print(" [Enter to skip]: ");
+    String newSSID = readSerialLine();
+    if (newSSID.length() > 0) {
+      wifiSSID = newSSID;
+      wifiConfigChanged = true;
+    }
+    Serial.println();
+    
+    // Small delay and clear buffer before next prompt
+    delay(50);
+    while (Serial.available()) Serial.read();
+    
+    // WiFi Password configuration
+    Serial.print("WiFi Password");
+    if (wifiPassword.length() > 0) {
+      Serial.print(" (current: ****)");
+    }
+    Serial.print(" [Enter to skip]: ");
+    String newPassword = readSerialLine();
+    if (newPassword.length() > 0) {
+      wifiPassword = newPassword;
+      wifiConfigChanged = true;
+    }
+    Serial.println();
+    
+    // Small delay and clear buffer before next prompt
+    delay(50);
+    while (Serial.available()) Serial.read();
+    
+    // Hostname configuration
+    Serial.print("Hostname");
+    if (strlen(host_name) > 0) {
+      Serial.print(" (current: " + String(host_name) + ")");
+    }
+    Serial.print(" [Enter to skip]: ");
+    String newHostname = readSerialLine();
+    bool hostnameChanged = false;
+    if (newHostname.length() > 0) {
+      if (newHostname.length() < 20) {
+        newHostname.toCharArray(host_name, 20);
+        hostnameChanged = true;
+        Serial.println();
+        Serial.println("Hostname updated to " + String(host_name));
+      } else {
+        Serial.println();
+        Serial.println("Invalid hostname. Must be less than 20 characters. Keeping current value.");
+      }
+    } else {
+      Serial.println();
+    }
+    
+    // Small delay and clear buffer before next prompt
+    delay(50);
+    while (Serial.available()) Serial.read();
+    
+    // Timezone configuration
+    Serial.print("Timezone offset");
+    Serial.print(" (current: " + String(timeZone) + ")");
+    Serial.print(" [Enter to skip]: ");
+    String timezoneStr = readSerialLine();
+    bool timezoneChanged = false;
+    if (timezoneStr.length() > 0) {
+      int newTimezone = timezoneStr.toInt();
+      if (newTimezone >= -12 && newTimezone <= 14) { // Valid timezone range
+        timeZone = newTimezone;
+        timezoneChanged = true;
+        Serial.println();
+        Serial.println("Timezone updated to " + String(timeZone));
+      } else {
+        Serial.println();
+        Serial.println("Invalid timezone. Must be between -12 and 14. Keeping current value.");
+      }
+    } else {
+      Serial.println();
+    }
+    
+    // Small delay and clear buffer before next prompt
+    delay(50);
+    while (Serial.available()) Serial.read();
+    
+    // Ping interval configuration
+    Serial.print("Ping interval (seconds)");
+    Serial.print(" (current: " + String(pingInterval) + ")");
+    Serial.print(" [Enter to skip]: ");
+    String pingIntervalStr = readSerialLine();
+    bool pingIntervalChanged = false;
+    if (pingIntervalStr.length() > 0) {
+      int newPingInterval = pingIntervalStr.toInt();
+      if (newPingInterval >= 5 && newPingInterval <= 300) { // Valid range: 5-300 seconds
+        pingInterval = newPingInterval;
+        pingIntervalChanged = true;
+        Serial.println();
+        Serial.println("Ping interval updated to " + String(pingInterval) + " seconds");
+      } else {
+        Serial.println();
+        Serial.println("Invalid ping interval. Must be between 5 and 300 seconds. Keeping current value.");
+      }
+    } else {
+      Serial.println();
+    }
+    
+    // Save WiFi credentials if changed
+    if (wifiConfigChanged) {
+      if (LittleFS.begin()) {
+        DynamicJsonDocument wifiJson(256);
+        wifiJson["ssid"] = wifiSSID;
+        wifiJson["password"] = wifiPassword;
+        File wifiFile = LittleFS.open("/wifi.json", "w");
+        if (wifiFile) {
+          serializeJson(wifiJson, wifiFile);
+          wifiFile.close();
+          Serial.println("WiFi credentials saved.");
+        }
+      }
+    }
+    
+    // Save timezone, ping interval, and hostname to config.json (always save if changed, or if we're already saving config)
+    if (timezoneChanged || pingIntervalChanged || hostnameChanged || wifiConfigChanged) {
+      if (LittleFS.begin()) {
+        DynamicJsonDocument json(512);
+        // Load existing config first to preserve other settings
+        if (LittleFS.exists("/config.json")) {
+          File configFile = LittleFS.open("/config.json", "r");
+          if (configFile) {
+            size_t size = configFile.size();
+            std::unique_ptr<char[]> buf(new char[size]);
+            configFile.readBytes(buf.get(), size);
+            deserializeJson(json, buf.get());
+            configFile.close();
+          }
+        }
+        json["timezone"] = timeZone;
+        json["ping_interval"] = pingInterval;
+        // Always save hostname if it was changed, or if it exists and we're saving config
+        if (hostnameChanged || strlen(host_name) > 0) {
+          json["hostname"] = host_name;
+        }
+        File configFile = LittleFS.open("/config.json", "w");
+        if (configFile) {
+          serializeJson(json, configFile);
+          configFile.close();
+          Serial.print("Configuration saved - hostname: '");
+          Serial.print(host_name);
+          Serial.print("', timezone: ");
+          Serial.print(timeZone);
+          Serial.print(", ping_interval: ");
+          Serial.println(pingInterval);
+        } else {
+          Serial.println("ERROR: Failed to open config.json for writing!");
+        }
+      }
+    }
+  } else {
+    Serial.println("Using existing configuration.");
+  }
+  
+  // Connect to WiFi
+  if (wifiSSID.length() == 0) {
+    Serial.println("ERROR: No WiFi SSID configured!");
+    Serial.println("Please reset and configure WiFi credentials.");
+    Serial.println("Entering configuration mode - press any key to configure WiFi...");
+    Serial.println("(You have 60 seconds to configure, or device will reset)");
+    
+    // Enter blocking loop waiting for configuration (with timeout)
+    unsigned long configStartTime = millis();
+    const unsigned long configTimeout = 60000; // 60 seconds
+    
+    while (wifiSSID.length() == 0 && (millis() - configStartTime < configTimeout)) {
+      if (Serial.available()) {
+        // Clear buffer completely
+        while (Serial.available()) Serial.read();
+        delay(50);
+        while (Serial.available()) Serial.read();
+        
+        Serial.println("\n=== Configuration Mode ===");
+        Serial.println("Press Enter to keep current value, or enter new value");
+        Serial.println();
+        
+        Serial.print("WiFi SSID");
+        if (wifiSSID.length() > 0) {
+          Serial.print(" (current: " + wifiSSID + ")");
+        }
+        Serial.print(" [Enter to skip]: ");
+        String newSSID = readSerialLine(30000); // 30 second timeout for input
+        if (newSSID.length() > 0) {
+          wifiSSID = newSSID;
+        }
+        Serial.println();
+        
+        // Clear buffer before next prompt
+        delay(50);
+        while (Serial.available()) Serial.read();
+        
+        Serial.print("WiFi Password");
+        if (wifiPassword.length() > 0) {
+          Serial.print(" (current: ****)");
+        }
+        Serial.print(" [Enter to skip]: ");
+        String newPassword = readSerialLine(30000); // 30 second timeout for input
+        if (newPassword.length() > 0) {
+          wifiPassword = newPassword;
+        }
+        Serial.println();
+        
+        // Clear buffer before next prompt
+        delay(50);
+        while (Serial.available()) Serial.read();
+        
+        // Hostname configuration
+        Serial.print("Hostname");
+        if (strlen(host_name) > 0) {
+          Serial.print(" (current: " + String(host_name) + ")");
+        }
+        Serial.print(" [Enter to skip]: ");
+        String newHostname = readSerialLine(30000);
+        bool hostnameChanged = false;
+        if (newHostname.length() > 0) {
+          if (newHostname.length() < 20) {
+            newHostname.toCharArray(host_name, 20);
+            hostnameChanged = true;
+            Serial.println();
+            Serial.println("Hostname updated to " + String(host_name));
+          } else {
+            Serial.println();
+            Serial.println("Invalid hostname. Must be less than 20 characters. Keeping current value.");
+          }
+        } else {
+          Serial.println();
+        }
+        
+        // Clear buffer before next prompt
+        delay(50);
+        while (Serial.available()) Serial.read();
+        
+        Serial.print("Timezone offset");
+        Serial.print(" (current: " + String(timeZone) + ")");
+        Serial.print(" [Enter to skip]: ");
+        String timezoneStr = readSerialLine(30000);
+        bool timezoneChanged = false;
+        if (timezoneStr.length() > 0) {
+          int newTimezone = timezoneStr.toInt();
+          if (newTimezone >= -12 && newTimezone <= 14) {
+            timeZone = newTimezone;
+            timezoneChanged = true;
+            Serial.println();
+            Serial.println("Timezone updated to " + String(timeZone));
+          } else {
+            Serial.println();
+            Serial.println("Invalid timezone. Must be between -12 and 14.");
+          }
+        } else {
+          Serial.println();
+        }
+        
+        // Clear buffer before next prompt
+        delay(50);
+        while (Serial.available()) Serial.read();
+        
+        // Ping interval configuration
+        Serial.print("Ping interval (seconds)");
+        Serial.print(" (current: " + String(pingInterval) + ")");
+        Serial.print(" [Enter to skip]: ");
+        String pingIntervalStr = readSerialLine(30000);
+        bool pingIntervalChanged = false;
+        if (pingIntervalStr.length() > 0) {
+          int newPingInterval = pingIntervalStr.toInt();
+          if (newPingInterval >= 5 && newPingInterval <= 300) {
+            pingInterval = newPingInterval;
+            pingIntervalChanged = true;
+            Serial.println();
+            Serial.println("Ping interval updated to " + String(pingInterval) + " seconds");
+          } else {
+            Serial.println();
+            Serial.println("Invalid ping interval. Must be between 5 and 300 seconds.");
+          }
+        } else {
+          Serial.println();
+        }
+        
+        // Save WiFi credentials if we have an SSID
+        if (wifiSSID.length() > 0) {
+          if (LittleFS.begin()) {
+            DynamicJsonDocument wifiJson(256);
+            wifiJson["ssid"] = wifiSSID;
+            wifiJson["password"] = wifiPassword;
+            File wifiFile = LittleFS.open("/wifi.json", "w");
+            if (wifiFile) {
+              serializeJson(wifiJson, wifiFile);
+              wifiFile.close();
+              Serial.println("WiFi credentials saved.");
+              
+              // Also save timezone, ping interval, and hostname to config.json
+              DynamicJsonDocument json(512);
+              if (LittleFS.exists("/config.json")) {
+                File configFile = LittleFS.open("/config.json", "r");
+                if (configFile) {
+                  size_t size = configFile.size();
+                  std::unique_ptr<char[]> buf(new char[size]);
+                  configFile.readBytes(buf.get(), size);
+                  deserializeJson(json, buf.get());
+                  configFile.close();
+                }
+              }
+              json["timezone"] = timeZone;
+              json["ping_interval"] = pingInterval;
+              // Always save hostname if it exists
+              if (strlen(host_name) > 0) {
+                json["hostname"] = host_name;
+              }
+              File configFile = LittleFS.open("/config.json", "w");
+              if (configFile) {
+                serializeJson(json, configFile);
+                configFile.close();
+                Serial.println("Configuration saved. Continuing setup...");
+              }
+              break; // Exit the loop
+            } else {
+              Serial.println("ERROR: Failed to open wifi.json for writing!");
+              wifiSSID = ""; // Reset to continue loop
+            }
+          } else {
+            Serial.println("ERROR: Failed to mount LittleFS for saving WiFi credentials!");
+            wifiSSID = ""; // Reset to continue loop
+          }
+        } else {
+          Serial.println("ERROR: WiFi SSID is required!");
+        }
+      }
+      delay(100);
+      yield();
+    }
+    
+    // If still no WiFi SSID after timeout, reset device
+    if (wifiSSID.length() == 0) {
+      Serial.println("\nConfiguration timeout. Resetting device in 3 seconds...");
+      delay(3000);
+      ESP.reset();
+    }
+  }
+  
+  WiFi.mode(WIFI_STA);
+  
+  // Apply static IP if configured
+  if (strlen(static_ip) > 0 && strlen(static_gw) > 0 && strlen(static_sn) > 0 && strlen(static_dns) > 0) {
+    IPAddress sip, sgw, ssn, dns;
+    sip.fromString(static_ip);
+    sgw.fromString(static_gw);
+    ssn.fromString(static_sn);
+    dns.fromString(static_dns);
+    if (dns != (uint32_t)0) {
+      WiFi.config(sip, sgw, ssn, dns);
+      Serial.println("Static IP configured");
+    }
+  }
+  
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(wifiSSID);
+  WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 40) {
+    delay(500);
+    Serial.print(".");
+    yield();
+    attempts++;
+  }
+  Serial.println();
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WiFi connected! IP: ");
+    Serial.println(WiFi.localIP());
+    
+    // Save network info to config.json
+    DynamicJsonDocument json(512);
+    // Load existing config first to preserve other settings
+    if (LittleFS.exists("/config.json")) {
+      File existingFile = LittleFS.open("/config.json", "r");
+      if (existingFile) {
+        size_t size = existingFile.size();
+        std::unique_ptr<char[]> buf(new char[size]);
+        existingFile.readBytes(buf.get(), size);
+        deserializeJson(json, buf.get());
+        existingFile.close();
+      }
+    }
+    // Always save hostname, timezone, and ping_interval to ensure they persist
+    // Use current variable values (which may have been set during configuration)
+    if (strlen(host_name) > 0) {
+      json["hostname"] = host_name;
+    }
+    json["passcode"] = passcode;
+    json["mqtt_host"] = mqtt_host;
+    json["mqtt_port_str"] = mqtt_port_str;
+    json["mqtt_user"] = mqtt_user;
+    json["mqtt_pass"] = mqtt_pass;
+    json["user_id"] = user_id;
+    json["port_str"] = port_str;
+    json["ip"] = WiFi.localIP().toString();
+    json["gw"] = WiFi.gatewayIP().toString();
+    json["sn"] = WiFi.subnetMask().toString();
+    json["dns"] = WiFi.dnsIP().toString();
+    json["timezone"] = timeZone; // Save timezone (use current value from variable)
+    json["ping_interval"] = pingInterval; // Save ping interval (use current value from variable)
+    
+    File configFile = LittleFS.open("/config.json", "w");
+    if (configFile) {
+      serializeJson(json, configFile);
+      configFile.close();
+      Serial.print("Configuration saved after WiFi connect - hostname: '");
+      Serial.print(host_name);
+      Serial.print("', timezone: ");
+      Serial.print(timeZone);
+      Serial.print(", ping_interval: ");
+      Serial.println(pingInterval);
+    } else {
+      Serial.println("ERROR: Failed to open config.json for writing after WiFi connect!");
+    }
+    json.clear();
+    
+    WiFi.onStationModeDisconnected(&lostWifiCallback);
+    return true;
+  } else {
+    Serial.println("Failed to connect to WiFi!");
+    Serial.println("Please check credentials and try again.");
+    return false;
+  }
+}
+#endif
 
 
 //+=============================================================================
@@ -260,8 +940,20 @@ void sendSequenceForm(int editId) {
   }
 
   // Load existing sequence if editing
-  // Use a modest JSON document size; sequences.json is typically small
-  DynamicJsonDocument seqDocs(2048);
+  // Use dynamic JSON document size based on file size
+  size_t seqDocCapacity = 2048; // default
+  if (editId > 0 && LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+    File f = LittleFS.open("/sequences.json","r");
+    if (f) {
+      size_t size = f.size();
+      size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+      seqDocCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+      if (seqDocCapacity < 1024) seqDocCapacity = 1024; // minimum 1KB
+      f.close();
+    }
+  }
+  
+  DynamicJsonDocument seqDocs(seqDocCapacity);
   JsonObject seqObj;
   if (editId > 0 && LittleFS.begin() && LittleFS.exists("/sequences.json")) {
     File f = LittleFS.open("/sequences.json","r");
@@ -292,6 +984,8 @@ void sendSequenceForm(int editId) {
     triggerParam = String(seqObj["trigger_time"] | "");
   } else if (seqObj.containsKey("trigger_period")) {
     triggerParam = String(seqObj["trigger_period"] | 0);
+  } else if (seqObj.containsKey("trigger_ip")) {
+    triggerParam = String(seqObj["trigger_ip"] | "");
   }
 
   server->sendContent_P("<form method='POST' action='/savesequence'>");
@@ -319,6 +1013,9 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("<option value='periodical'");
   if (trigger == "periodical") server->sendContent_P(" selected");
   server->sendContent_P(">Periodical</option>");
+  server->sendContent_P("<option value='device_online'");
+  if (trigger == "device_online") server->sendContent_P(" selected");
+  server->sendContent_P(">Device Online (Ping)</option>");
   server->sendContent_P("</select></div>");
 
   // Trigger parameter area
@@ -343,6 +1040,12 @@ void sendSequenceForm(int editId) {
   // Period input for periodical
   server->sendContent_P("<input type='number' class='form-control' name='trigger_period' id='triggerPeriodInput' style='display:none;' min='1' placeholder='Seconds'");
   if (trigger == "periodical" && triggerParam.length() > 0) {
+    server->sendContent((String(" value='") + triggerParam + "'").c_str());
+  }
+  server->sendContent_P(">");
+  // IP address input for device_online
+  server->sendContent_P("<input type='text' class='form-control' name='trigger_ip' id='triggerIpInput' style='display:none;' placeholder='192.168.1.100'");
+  if (trigger == "device_online" && triggerParam.length() > 0) {
     server->sendContent((String(" value='") + triggerParam + "'").c_str());
   }
   server->sendContent_P(">");
@@ -495,11 +1198,13 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("var cs=document.getElementById('triggerCmdSelect');");
   server->sendContent_P("var ti=document.getElementById('triggerTimeInput');");
   server->sendContent_P("var pi=document.getElementById('triggerPeriodInput');");
+  server->sendContent_P("var ipi=document.getElementById('triggerIpInput');");
   server->sendContent_P("var l=document.getElementById('triggerParamLabel');");
-  server->sendContent_P("cs.style.display='none';ti.style.display='none';pi.style.display='none';");
+  server->sendContent_P("cs.style.display='none';ti.style.display='none';pi.style.display='none';ipi.style.display='none';");
   server->sendContent_P("if(t=='on_receive'||t=='on_transmit'){g.style.display='block';l.innerHTML='Command:';cs.style.display='block';}");
-  server->sendContent_P("else if(t=='time_of_day'){g.style.display='block';l.innerHTML='Time:';ti.style.display='block';}");
+  server->sendContent_P("else if(t=='time_of_day'){g.style.display='block';l.innerHTML='Time (24h):';ti.style.display='block';}");
   server->sendContent_P("else if(t=='periodical'){g.style.display='block';l.innerHTML='Every (seconds):';pi.style.display='block';}");
+  server->sendContent_P("else if(t=='device_online'){g.style.display='block';l.innerHTML='Device IP Address:';ipi.style.display='block';}");
   server->sendContent_P("else{g.style.display='none';}}");
   server->sendContent_P("function addElement(){");
   server->sendContent_P("  var c=document.getElementById('elementsContainer');");
@@ -558,7 +1263,7 @@ bool validUID(char* user_id) {
 //+=============================================================================
 // Valid EPOCH time retrieval
 //
-bool validEPOCH(time_t timenow, const char* source = nullptr) {
+bool validEPOCH(time_t timenow, const char* source) {
   // Threshold roughly corresponds to year ~1999 (safe lower bound)
   if (timenow < 922838400) {
     String server = (source != nullptr) ? String(source) : String("(unknown)");
@@ -567,7 +1272,7 @@ bool validEPOCH(time_t timenow, const char* source = nullptr) {
     Serial.print("  Raw epoch returned: ");
     Serial.println(timenow);
 
-    time_t assumedNow = now() - (timeZone * SECS_PER_HOUR);
+    time_t assumedNow = now() + (timeZone * SECS_PER_HOUR);
     Serial.print("  Assumed local epoch now: ");
     Serial.println(assumedNow);
     Serial.print("  Assumed local time (HH:MM:SS): ");
@@ -630,7 +1335,7 @@ bool validateHMAC(String epid, String mid, String timestamp, String signature, I
     userIDError = !(validUID(user_id));
 
     time_t timethen = timestamp.toInt();
-    time_t timenow = now() - (timeZone * SECS_PER_HOUR);
+    time_t timenow = now() + (timeZone * SECS_PER_HOUR);
     time_t timediff = abs(timethen - timenow);
     if (timediff > 30) {
       Serial.println("Failed security check, signature is too old");
@@ -780,6 +1485,7 @@ void disableLed()
 //+=============================================================================
 // Gets called when WiFiManager enters configuration mode
 //
+#if useWiFiManager == 1
 void configModeCallback (WiFiManager *myWiFiManager) {
   Serial.println("Entered config mode");
   Serial.println(WiFi.softAPIP());
@@ -788,6 +1494,7 @@ void configModeCallback (WiFiManager *myWiFiManager) {
   //entered config mode, make led toggle faster
   ticker.attach(0.2, tick);
 }
+#endif
 
 
 //+=============================================================================
@@ -807,6 +1514,11 @@ void lostWifiCallback (const WiFiEventStationModeDisconnected& evt) {
 // Should not return false if Wifi cannot be connected, it will loop
 //
 bool setupWifi(bool resetConf) {
+#if useWiFiManager == 0
+  // Use serial-based WiFi setup
+  return setupWifiSerial(resetConf);
+#else
+  // Use WiFiManager (original code)
   // start ticker with 0.5 because we start in AP mode and try to connect
   ticker.attach(0.5, tick);
   
@@ -861,6 +1573,8 @@ bool setupWifi(bool resetConf) {
           if (json.containsKey("gw")) strncpy(static_gw, json["gw"], 16);
           if (json.containsKey("sn")) strncpy(static_sn, json["sn"], 16);
           if (json.containsKey("dns")) strncpy(static_dns, json["dns"], 16);
+          if (json.containsKey("timezone")) timeZone = json["timezone"];
+          if (json.containsKey("ping_interval")) pingInterval = json["ping_interval"];
         } else {
           Serial.println("Failed to load json config");
         }
@@ -934,7 +1648,10 @@ bool setupWifi(bool resetConf) {
   if (shouldSaveConfig) {
     Serial.println(" config...");
     DynamicJsonDocument json(512);
-    json["hostname"] = host_name;
+    // Always save hostname, timezone, and ping_interval to ensure they persist
+    if (strlen(host_name) > 0) {
+      json["hostname"] = host_name;
+    }
     json["passcode"] = passcode;
     json["mqtt_host"] = mqtt_host;
     json["mqtt_port_str"] = mqtt_port_str;
@@ -946,6 +1663,8 @@ bool setupWifi(bool resetConf) {
     json["gw"] = WiFi.gatewayIP().toString();
     json["sn"] = WiFi.subnetMask().toString();
     json["dns"] = WiFi.dnsIP().toString();
+    json["timezone"] = timeZone; // Save timezone
+    json["ping_interval"] = pingInterval; // Save ping interval
 
     File configFile = LittleFS.open("/config.json", "w");
     if (!configFile) {
@@ -965,6 +1684,7 @@ bool setupWifi(bool resetConf) {
   // keep LED on
   digitalWrite(ledpin, LOW);
   return true;
+#endif // useWiFiManager
 }
 
 //+=============================================================================
@@ -1000,9 +1720,19 @@ void checkSequenceTriggers(String triggerType, int cmdIndex) {
     return;
   }
   
-  // Use a shared static JSON document to avoid heap fragmentation and keep
-  // stack usage low when checking triggers frequently.
-  sequenceTriggerDocs.clear();
+  // Calculate document size dynamically to avoid NoMemory errors
+  // This is especially important for sequences with many steps
+  size_t fileSize = f.size();
+  size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
+  size_t docCapacity = (calculatedCapacity < 8192) ? calculatedCapacity : 8192; // Cap at 8KB
+  if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+  
+  Serial.print("checkSequenceTriggers: fileSize=");
+  Serial.print(fileSize);
+  Serial.print(", docCapacity=");
+  Serial.println(docCapacity);
+  
+  DynamicJsonDocument sequenceTriggerDocs(docCapacity);
   DeserializationError err = deserializeJson(sequenceTriggerDocs, f);
   f.close();
   if (err) {
@@ -1090,12 +1820,23 @@ void startSequence(int sequenceIndex) {
     return;
   }
   
-  DynamicJsonDocument docs(8192);
+  // Calculate document size dynamically to avoid NoMemory errors
   File f = LittleFS.open("/sequences.json", "r");
   if (!f) {
     Serial.println("startSequence: failed to open sequences.json");
     return;
   }
+  size_t fileSize = f.size();
+  size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
+  size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // Cap at 16KB
+  if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+  
+  Serial.print("startSequence: fileSize=");
+  Serial.print(fileSize);
+  Serial.print(", docCapacity=");
+  Serial.println(docCapacity);
+  
+  DynamicJsonDocument docs(docCapacity);
   DeserializationError err = deserializeJson(docs, f);
   f.close();
   if (err) {
@@ -1226,7 +1967,7 @@ void processSequences() {
           String encoding = cmd["encoding"] | "";
           state.waitForReceiveCode = strtoull(("0x" + data).c_str(), 0, 0);
           state.waitForReceiveType = strToDecodeType(encoding.c_str());
-          state.lastReceiveCheck = (unsigned long)last_recv.timestamp; // Store timestamp when we start waiting
+          state.lastReceiveCheck = (unsigned long)last_recv[0].timestamp; // Store timestamp when we start waiting
           Serial.println(String("Sequence waiting for receive: ") + encoding + " " + data);
         } else {
           // Invalid command, skip this element
@@ -1235,13 +1976,13 @@ void processSequences() {
         }
       } else {
         // Check if we received the expected code
-        if (last_recv.valid && last_recv.timestamp > 0) {
+        if (last_recv[0].valid && last_recv[0].timestamp > 0) {
           // Check if this is a new receive (timestamp is newer than when we started waiting)
           time_t waitStartTime = (time_t)state.lastReceiveCheck;
-          if (last_recv.timestamp > waitStartTime) {
+          if (last_recv[0].timestamp > waitStartTime) {
             // Check if received code matches
-            uint64_t receivedCode = strtoull(("0x" + String(last_recv.data)).c_str(), 0, 0);
-            decode_type_t receivedType = strToDecodeType(last_recv.encoding);
+            uint64_t receivedCode = strtoull(("0x" + String(last_recv[0].data)).c_str(), 0, 0);
+            decode_type_t receivedType = strToDecodeType(last_recv[0].encoding);
             
             if (receivedCode == state.waitForReceiveCode && 
                 receivedType == state.waitForReceiveType) {
@@ -1253,7 +1994,7 @@ void processSequences() {
               state.lastReceiveCheck = 0;
             }
             // Update last check time to avoid re-checking the same code
-            state.lastReceiveCheck = (unsigned long)last_recv.timestamp;
+            state.lastReceiveCheck = (unsigned long)last_recv[0].timestamp;
           }
         }
       }
@@ -1356,10 +2097,17 @@ void setup() {
   Serial.print(configpin);
   Serial.print(" set to: ");
   Serial.println(digitalRead(configpin));
+  
+  // Setup WiFi first (before initializing Code arrays to save memory during setup)
   if (!setupWifi(digitalRead(configpin) == LOW))
     return;
 
   Serial.println("WiFi configuration complete");
+  
+  // Initialize code arrays after WiFi is connected (when we have more heap available)
+  yield();
+  initCodeArrays();
+  yield();
 
   // If static network settings (including DNS) are configured, apply them now so
   // WiFi.dnsIP() and hostname lookups (NTP, external IP) work correctly.
@@ -1374,10 +2122,18 @@ void setup() {
     }
   }
 
+  // Set hostname from config, but don't overwrite if it's already set
+  // This prevents overwriting a configured hostname with the default
   if (strlen(host_name) > 0) {
     WiFi.hostname(host_name);
+    Serial.print("Hostname set to: ");
+    Serial.println(host_name);
   } else {
-    WiFi.hostname().toCharArray(host_name, 20);
+    // Only get default hostname if we don't have one configured
+    String defaultHostname = WiFi.hostname();
+    defaultHostname.toCharArray(host_name, 20);
+    Serial.print("Using default hostname: ");
+    Serial.println(host_name);
   }
 
   while (WiFi.status() != WL_CONNECTED) {
@@ -1477,6 +2233,8 @@ void setup() {
 
   // loadDeviceStates(deviceState);
 
+#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
+#if getTime == 1
   Serial.println("Starting UDP");
   ntpUDP.begin(localPort);
   Serial.print("Local port: ");
@@ -1484,6 +2242,8 @@ void setup() {
   Serial.println("Waiting for sync");
   setSyncProvider(getNtpTime);
   setSyncInterval(300);
+#endif
+#endif
 
   // Configure the server
   server->on("/json", []() { // JSON handler for more complicated IR blaster routines
@@ -1639,19 +2399,20 @@ void setup() {
     Serial.println("Connection received endpoint '/received'");
     if (securityCheck(server, user_id)) {
       int id = server->arg("id").toInt();
-      String output;
-      if (id == 1 && last_recv.valid) {
-        sendCodePage(last_recv);
-      } else if (id == 2 && last_recv_2.valid) {
-        sendCodePage(last_recv_2);
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-      } else if (id == 3 && last_recv_3.valid) {
-        sendCodePage(last_recv_3);
-      } else if (id == 4 && last_recv_4.valid) {
-        sendCodePage(last_recv_4);
-      } else if (id == 5 && last_recv_5.valid) {
-        sendCodePage(last_recv_5);
-#endif
+      if (id >= 1 && id <= MAX_RECEIVED_HISTORY && last_recv[id - 1].valid) {
+        sendCodePage(last_recv[id - 1]);
+      } else {
+        sendHomePage("Code does not exist", "Alert", 2, 404); // 404
+      }
+    }
+  });
+
+  server->on("/transmitted", []() {
+    Serial.println("Connection received endpoint '/transmitted'");
+    if (securityCheck(server, user_id)) {
+      int id = server->arg("id").toInt();
+      if (id >= 1 && id <= MAX_TRANSMITTED_HISTORY && last_send[id - 1].valid) {
+        sendCodePage(last_send[id - 1]);
       } else {
         sendHomePage("Code does not exist", "Alert", 2, 404); // 404
       }
@@ -1662,7 +2423,6 @@ void setup() {
   server->on("/commands", []() {
     Serial.println("Connection received endpoint '/commands'");
     if (!securityCheck(server, user_id)) return;
-    DynamicJsonDocument docs(4096);
     server->sendHeader("Content-Type", "text/html");
     sendHeader(200);
   server->sendContent_P("<div class='row'><div class='col-md-12'><h2>Saved Commands</h2>");
@@ -1680,10 +2440,15 @@ void setup() {
     if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
       File f = LittleFS.open("/commands.json","r");
       if (f) {
+        // Calculate dynamic capacity based on file size
         size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(docs, buf.get());
+        size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+        size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+        if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+        DynamicJsonDocument docs(docCapacity);
+        // Deserialize directly from file stream (no intermediate buffer)
+        DeserializationError err = deserializeJson(docs, f);
         f.close();
         if (!err && docs.is<JsonArray>()) {
           server->sendContent_P("<table class='table table-striped'><thead><tr><th>#</th><th>Name</th><th>Encoding</th><th>Actions</th></tr></thead><tbody>");
@@ -1753,8 +2518,26 @@ void setup() {
     String address = server->arg("address");
     String raw = server->arg("raw");
 
-    // Use a simple, flat top-level array for commands
-    DynamicJsonDocument docs(4096);
+    // Calculate required capacity dynamically
+    size_t docCapacity = 4096; // default
+    size_t existingSize = 0;
+    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
+      File f = LittleFS.open("/commands.json","r");
+      if (f) {
+        existingSize = f.size();
+        f.close();
+        // Estimate new command size: name + data + encoding + address + raw + overhead
+        size_t newCommandSize = name.length() + data.length() + encoding.length() + 
+                                address.length() + raw.length() + 200; // 200 bytes for JSON structure overhead
+        // Calculate capacity: existing size + new command + 30% overhead
+        size_t calculatedCapacity = (size_t)((existingSize + newCommandSize) * 1.3);
+        // Cap at 16KB to avoid memory issues, minimum 1KB
+        docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
+        if (docCapacity < 1024) docCapacity = 1024;
+      }
+    }
+
+    DynamicJsonDocument docs(docCapacity);
     JsonArray arr = docs.to<JsonArray>();  // default to empty array
 
     // Load existing commands if file exists
@@ -1785,7 +2568,8 @@ void setup() {
       File wf = LittleFS.open("/commands.json","w");
       if (wf) { serializeJson(docs,wf); wf.close(); }
     }
-    server->sendHeader("Location","/commands"); server->send(303,"text/plain","");
+    server->sendHeader("Location","/commands?status=Command%20saved&kind=success");
+    server->send(303,"text/plain","");
   });
 
   server->on("/editcommand", []() {
@@ -1793,36 +2577,48 @@ void setup() {
     if (!securityCheck(server, user_id)) return;
     int id = server->arg("id").toInt();
     if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
-    DynamicJsonDocument docs(4096);
-    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
-      File f = LittleFS.open("/commands.json","r");
-      if (f) {
-        size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(docs, buf.get());
-        f.close();
-        if (!err && docs.is<JsonArray>()) {
-          JsonArray arr = docs.as<JsonArray>();
-          int idx = id - 1;
-          if (idx >=0 && idx < static_cast<int>(arr.size())) {
-            JsonObject cmd = arr[idx];
-            String name = cmd["name"] | "";
-            String data = cmd["data"] | "";
-            String encoding = cmd["encoding"] | "";
-            int length = cmd["length"] | 0;
-            sendHeader(200);
-            server->sendContent((String("<form method='POST' action='/updatecommand'><input type='hidden' name='id' value='") + String(id) + "'/>").c_str());
-            server->sendContent((String("<div class='form-group'><label>Name</label><input class='form-control' name='name' value='") + name + "'/></div>").c_str());
-            server->sendContent((String("<div class='form-group'><label>Data</label><textarea class='form-control' name='data'>") + data + "</textarea></div>").c_str());
-            server->sendContent((String("<div class='form-group'><label>Encoding</label><input class='form-control' name='encoding' value='") + encoding + "'/></div>").c_str());
-            server->sendContent((String("<div class='form-group'><label>Length</label><input class='form-control' name='length' value='") + String(length) + "'/></div>").c_str());
-            server->sendContent_P("<button class='btn btn-primary' type='submit'>Update</button> <a class='btn btn-default' href='/commands'>Cancel</a></form>");
-            sendFooter();
-            return;
-          }
-        }
-      }
+    
+    if (!LittleFS.begin() || !LittleFS.exists("/commands.json")) {
+      sendHomePage("Commands file not found","Error",3);
+      return;
+    }
+
+    // Open once to determine file size for JSON capacity
+    File f = LittleFS.open("/commands.json","r");
+    if (!f) {
+      sendHomePage("Failed to open commands file","Error",3);
+      return;
+    }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      sendHomePage("Invalid commands file","Error",3);
+      return;
+    }
+
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    if (idx >=0 && idx < static_cast<int>(arr.size())) {
+      JsonObject cmd = arr[idx];
+      String name = cmd["name"] | "";
+      String data = cmd["data"] | "";
+      String encoding = cmd["encoding"] | "";
+      int length = cmd["length"] | 0;
+      sendHeader(200);
+      server->sendContent((String("<form method='POST' action='/updatecommand'><input type='hidden' name='id' value='") + String(id) + "'/>").c_str());
+      server->sendContent((String("<div class='form-group'><label>Name</label><input class='form-control' name='name' value='") + name + "'/></div>").c_str());
+      server->sendContent((String("<div class='form-group'><label>Data</label><textarea class='form-control' name='data'>") + data + "</textarea></div>").c_str());
+      server->sendContent((String("<div class='form-group'><label>Encoding</label><input class='form-control' name='encoding' value='") + encoding + "'/></div>").c_str());
+      server->sendContent((String("<div class='form-group'><label>Length</label><input class='form-control' name='length' value='") + String(length) + "'/></div>").c_str());
+      server->sendContent_P("<button class='btn btn-primary' type='submit'>Update</button> <a class='btn btn-default' href='/commands'>Cancel</a></form>");
+      sendFooter();
+      return;
     }
     sendHomePage("Command not found","Alert",2);
   });
@@ -1833,36 +2629,52 @@ void setup() {
     int id = server->arg("id").toInt();
     String name = server->arg("name");
     if (id <= 0) { sendHomePage("Invalid id","Error",3); return; }
-    DynamicJsonDocument docs(4096);
-    if (LittleFS.begin() && LittleFS.exists("/commands.json")) {
-      File f = LittleFS.open("/commands.json","r");
-      if (f) {
-        size_t size = f.size();
-        std::unique_ptr<char[]> buf(new char[size]);
-        f.readBytes(buf.get(), size);
-        DeserializationError err = deserializeJson(docs, buf.get());
-        f.close();
-        if (!err && docs.is<JsonArray>()) {
-          JsonArray arr = docs.as<JsonArray>();
-          int idx = id - 1;
-          if (idx >=0 && idx < static_cast<int>(arr.size())) {
-            JsonObject cmd = arr[idx];
-            if (name.length() > 0) cmd["name"] = name;
-            cmd["data"] = server->arg("data");
-            cmd["encoding"] = server->arg("encoding");
-            cmd["length"] = server->hasArg("length") ? server->arg("length").toInt() : 0;
-            if (LittleFS.begin()) {
-              File wf = LittleFS.open("/commands.json","w");
-              if (wf) { serializeJson(docs,wf); wf.close(); }
-            }
-            // After updating, go back to the commands list with a success message
-            server->sendHeader("Location", "/commands?status=Command%20updated&kind=success");
-            server->send(303, "text/plain", "");
-            return;
-          }
-        }
-      }
+    
+    if (!LittleFS.begin() || !LittleFS.exists("/commands.json")) {
+      server->sendHeader("Location", "/commands?status=Commands%20file%20not%20found&kind=error");
+      server->send(303, "text/plain", "");
+      return;
     }
+
+    // Open once to determine file size for JSON capacity
+    File f = LittleFS.open("/commands.json","r");
+    if (!f) {
+      server->sendHeader("Location", "/commands?status=Failed%20to%20open%20commands%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead for potential size changes
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
+    DeserializationError err = deserializeJson(docs, f);
+    f.close();
+    if (err || !docs.is<JsonArray>()) {
+      server->sendHeader("Location", "/commands?status=Invalid%20commands%20file&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+
+    JsonArray arr = docs.as<JsonArray>();
+    int idx = id - 1;
+    if (idx >=0 && idx < static_cast<int>(arr.size())) {
+      JsonObject cmd = arr[idx];
+      if (name.length() > 0) cmd["name"] = name;
+      cmd["data"] = server->arg("data");
+      cmd["encoding"] = server->arg("encoding");
+      cmd["length"] = server->hasArg("length") ? server->arg("length").toInt() : 0;
+      if (LittleFS.begin()) {
+        File wf = LittleFS.open("/commands.json","w");
+        if (wf) { serializeJson(docs,wf); wf.close(); }
+      }
+      // After updating, go back to the commands list with a success message
+      server->sendHeader("Location", "/commands?status=Command%20updated&kind=success");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
     // On failure, return to commands list with an error message
     server->sendHeader("Location", "/commands?status=Failed%20to%20update%20command&kind=error");
     server->send(303, "text/plain", "");
@@ -1893,7 +2705,7 @@ void setup() {
     }
     size_t size = f.size();
     size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
-    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096; // cap at 4KB
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
     if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
 
     DynamicJsonDocument docs(docCapacity);
@@ -1949,17 +2761,23 @@ void setup() {
     int out = server->hasArg("out") ? server->arg("out").toInt() : 1;
     bool simple = server->hasArg("simple");
     
-    DynamicJsonDocument docs(4096);
     if (!LittleFS.begin() || !LittleFS.exists("/commands.json")) {
       sendHomePage("Commands file not found", "Error", 3);
       return;
     }
     
+    // Open once to determine file size for JSON capacity
     File f = LittleFS.open("/commands.json", "r");
     if (!f) {
       sendHomePage("Failed to open commands file", "Error", 3);
       return;
     }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
     DeserializationError err = deserializeJson(docs, f);
     f.close();
     if (err || !docs.is<JsonArray>()) {
@@ -2094,24 +2912,61 @@ void setup() {
     String trigger = server->arg("trigger");
     int original_id = server->hasArg("original_id") ? server->arg("original_id").toInt() : 0;
 
-    // Load existing sequences with dynamic JSON capacity based on file size
-    DynamicJsonDocument docs(2048); // default small doc; may be resized below
+    // First, count the number of elements to estimate new sequence size
+    int elementCount = 0;
+    int argCount = server->args();
+    for (int i = 0; i < argCount; i++) {
+      if (server->argName(i) == "element_action[]") {
+        elementCount++;
+      }
+    }
+    
+    // Limit to reasonable number to prevent memory issues
+    if (elementCount > 100) {
+      server->sendHeader("Location", "/sequences?status=Too%20many%20elements%20(max%20100)&kind=error");
+      server->send(303, "text/plain", "");
+      return;
+    }
+    
+    // Estimate new sequence size: name + trigger + elements (each ~50 bytes) + overhead
+    size_t newSequenceSize = name.length() + trigger.length() + (elementCount * 50) + 300;
+
+    // Calculate required capacity dynamically
+    size_t docCapacity = 4096; // default
+    size_t existingSize = 0;
+    if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
+      File f = LittleFS.open("/sequences.json","r");
+      if (f) {
+        existingSize = f.size();
+        f.close();
+        // Calculate capacity: existing size + new sequence + 30% overhead
+        size_t calculatedCapacity = (size_t)((existingSize + newSequenceSize) * 1.3);
+        // Cap at 16KB to avoid memory issues, minimum 1KB
+        docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
+        if (docCapacity < 1024) docCapacity = 1024;
+        
+        Serial.print("savesequence: elementCount=");
+        Serial.print(elementCount);
+        Serial.print(", existingSize=");
+        Serial.print(existingSize);
+        Serial.print(", newSequenceSize=");
+        Serial.print(newSequenceSize);
+        Serial.print(", docCapacity=");
+        Serial.println(docCapacity);
+      }
+    }
+
+    yield(); // Feed watchdog before large allocation
+    DynamicJsonDocument docs(docCapacity);
     JsonArray arr = docs.to<JsonArray>();  // default to empty array
     if (LittleFS.begin() && LittleFS.exists("/sequences.json")) {
       File f = LittleFS.open("/sequences.json","r");
       if (f) {
-        size_t size = f.size();
-        size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
-        size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096; // cap at 4KB
-        if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
-
-        DynamicJsonDocument tmp(docCapacity);
-        DeserializationError err = deserializeJson(tmp, f);
+        yield(); // Feed watchdog before deserialization
+        DeserializationError err = deserializeJson(docs, f);
         f.close();
-        if (!err && tmp.is<JsonArray>()) {
-          // Move parsed array into docs to keep a single owning document
-          docs.clear();
-          docs.set(tmp);
+        yield(); // Feed watchdog after file operation
+        if (!err && docs.is<JsonArray>()) {
           arr = docs.as<JsonArray>();
         } else {
           // If file is corrupt, start fresh with an empty array instead of writing garbage
@@ -2137,6 +2992,7 @@ void setup() {
       }
     } else {
       for (int i = 0; i < (int)arr.size(); i++) {
+        if (i % 5 == 0) yield(); // Feed watchdog every 5 sequences
         String existingName = arr[i]["name"] | "";
         if (existingName == name) { foundIdx = i; break; }
       }
@@ -2157,6 +3013,7 @@ void setup() {
     seq.remove("trigger_cmd_index");
     seq.remove("trigger_time");
     seq.remove("trigger_period");
+    seq.remove("trigger_ip");
 
     if (trigger == "on_receive" || trigger == "on_transmit") {
       int trigger_cmd_index = server->hasArg("trigger_cmd_index") ? server->arg("trigger_cmd_index").toInt() : -1;
@@ -2167,52 +3024,112 @@ void setup() {
     } else if (trigger == "periodical") {
       int trigger_period = server->hasArg("trigger_period") ? server->arg("trigger_period").toInt() : 0;
       seq["trigger_period"] = trigger_period;
+    } else if (trigger == "device_online") {
+      String trigger_ip = server->arg("trigger_ip");
+      seq["trigger_ip"] = trigger_ip;
     }
 
-    // Elements: collect arrays in order
-    String actions[10];
-    String values[10];
-    String cmdIndices[10];
-    String seqIndices[10];
-    int actionCount = 0, valueCount = 0, cmdIndexCount = 0, seqIndexCount = 0;
-    int argCount = server->args();
-    for (int i = 0; i < argCount; i++) {
-      String argName = server->argName(i);
-      if (argName == "element_action[]" && actionCount < 10) {
-        actions[actionCount++] = server->arg(i);
-      } else if (argName == "element_value[]" && valueCount < 10) {
-        values[valueCount++] = server->arg(i);
-      } else if (argName == "element_cmd_index[]" && cmdIndexCount < 10) {
-        cmdIndices[cmdIndexCount++] = server->arg(i);
-      } else if (argName == "element_sequence_index[]" && seqIndexCount < 10) {
-        seqIndices[seqIndexCount++] = server->arg(i);
-      }
-    }
-
+    // Elements: process directly to avoid stack overflow from large String arrays
+    // (elementCount already calculated above)
     seq.remove("elements");
     JsonArray elems = seq.createNestedArray("elements");
+    
+    // Second pass: collect indices for each element type
+    // Use small arrays to track which arg index corresponds to which element
+    int actionIndices[100] = {0};
+    int valueIndices[100] = {0};
+    int cmdIndexIndices[100] = {0};
+    int seqIndexIndices[100] = {0};
+    int actionCount = 0, valueCount = 0, cmdIndexCount = 0, seqIndexCount = 0;
+    
+    for (int i = 0; i < argCount; i++) {
+      if (i % 10 == 0) yield(); // Feed watchdog every 10 args
+      String argName = server->argName(i);
+      if (argName == "element_action[]" && actionCount < 100) {
+        actionIndices[actionCount++] = i;
+      } else if (argName == "element_value[]" && valueCount < 100) {
+        valueIndices[valueCount++] = i;
+      } else if (argName == "element_cmd_index[]" && cmdIndexCount < 100) {
+        cmdIndexIndices[cmdIndexCount++] = i;
+      } else if (argName == "element_sequence_index[]" && seqIndexCount < 100) {
+        seqIndexIndices[seqIndexCount++] = i;
+      }
+    }
+    
+    // Build elements array - process each action and get corresponding values
     for (int i = 0; i < actionCount; i++) {
+      if (i % 5 == 0) yield(); // Feed watchdog every 5 elements
       JsonObject el = elems.createNestedObject();
-      String action = actions[i];
+      // Get action string directly without storing
+      String action = server->arg(actionIndices[i]);
       el["action"] = action;
+      
       if (action == "wait") {
-        int v = (i < valueCount && values[i].length() > 0) ? values[i].toInt() : 1;
+        int v = 1;
+        if (i < valueCount) {
+          String valStr = server->arg(valueIndices[i]);
+          if (valStr.length() > 0) {
+            v = valStr.toInt();
+          }
+        }
         el["value"] = v;
       } else if (action == "transmit" || action == "wait_for_receive") {
-        int ci = (i < cmdIndexCount && cmdIndices[i].length() > 0) ? cmdIndices[i].toInt() : -1;
+        int ci = -1;
+        if (i < cmdIndexCount) {
+          String ciStr = server->arg(cmdIndexIndices[i]);
+          if (ciStr.length() > 0) {
+            ci = ciStr.toInt();
+          }
+        }
         el["cmd_index"] = ci;
       } else if (action == "run_sequence") {
-        int si = (i < seqIndexCount && seqIndices[i].length() > 0) ? seqIndices[i].toInt() : -1;
+        int si = -1;
+        if (i < seqIndexCount) {
+          String siStr = server->arg(seqIndexIndices[i]);
+          if (siStr.length() > 0) {
+            si = siStr.toInt();
+          }
+        }
         el["sequence_index"] = si;
       }
     }
 
+    yield(); // Feed watchdog before file write
     if (LittleFS.begin()) {
       File wf = LittleFS.open("/sequences.json","w");
       if (wf) {
-        serializeJson(docs,wf);
+        yield(); // Feed watchdog before serialization
+        size_t bytesWritten = serializeJson(docs, wf);
         wf.close();
+        yield(); // Feed watchdog after file write
+        Serial.print("savesequence: wrote ");
+        Serial.print(bytesWritten);
+        Serial.println(" bytes to sequences.json");
+        
+        // Verify the write by checking file size
+        File verify = LittleFS.open("/sequences.json","r");
+        if (verify) {
+          size_t verifySize = verify.size();
+          verify.close();
+          yield(); // Feed watchdog after verification
+          if (verifySize == 0) {
+            Serial.println("savesequence: ERROR - file is empty after write!");
+            server->sendHeader("Location","/sequences?status=Failed%20to%20save%20sequence%20(file%20empty)&kind=error");
+            server->send(303,"text/plain","");
+            return;
+          }
+        }
+      } else {
+        Serial.println("savesequence: ERROR - failed to open sequences.json for writing");
+        server->sendHeader("Location","/sequences?status=Failed%20to%20open%20file%20for%20writing&kind=error");
+        server->send(303,"text/plain","");
+        return;
       }
+    } else {
+      Serial.println("savesequence: ERROR - LittleFS.begin() failed");
+      server->sendHeader("Location","/sequences?status=File%20system%20error&kind=error");
+      server->send(303,"text/plain","");
+      return;
     }
     // Redirect back to sequences list with a status banner
     server->sendHeader("Location","/sequences?status=Sequence%20saved&kind=success");
@@ -2244,7 +3161,7 @@ void setup() {
     
     size_t size = f.size();
     size_t calculatedCapacity = (size_t)(size * 1.2);
-    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096;
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
     if (docCapacity < 1024) docCapacity = 1024;
     
     DynamicJsonDocument docs(docCapacity);
@@ -2330,13 +3247,19 @@ void setup() {
       return;
     }
     
-    DynamicJsonDocument docs(2048);
+    // Open once to determine file size for JSON capacity
     File f = LittleFS.open("/sequences.json", "r");
     if (!f) {
       server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
       server->send(303, "text/plain", "");
       return;
     }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
     DeserializationError err = deserializeJson(docs, f);
     f.close();
     if (err || !docs.is<JsonArray>()) {
@@ -2381,13 +3304,19 @@ void setup() {
       return;
     }
     
-    DynamicJsonDocument docs(2048);
+    // Open once to determine file size for JSON capacity
     File f = LittleFS.open("/sequences.json", "r");
     if (!f) {
       server->sendHeader("Location", "/sequences?status=Failed%20to%20open%20sequences%20file&kind=error");
       server->send(303, "text/plain", "");
       return;
     }
+    size_t size = f.size();
+    size_t calculatedCapacity = (size_t)(size * 1.2); // 20% overhead
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // cap at 16KB
+    if (docCapacity < 1024) docCapacity = 1024; // minimum 1KB
+
+    DynamicJsonDocument docs(docCapacity);
     DeserializationError err = deserializeJson(docs, f);
     f.close();
     if (err || !docs.is<JsonArray>()) {
@@ -2478,7 +3407,7 @@ void setup() {
     
     size_t size = f.size();
     size_t calculatedCapacity = (size_t)(size * 1.2);
-    size_t docCapacity = (calculatedCapacity < 4096) ? calculatedCapacity : 4096;
+    size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
     if (docCapacity < 1024) docCapacity = 1024;
     
     DynamicJsonDocument docs(docCapacity);
@@ -2589,7 +3518,9 @@ void setup() {
   server->begin();
   Serial.println("HTTP Server started on port " + String(port));
 
+#if getExternalIP == 1
   externalIP();
+#endif
 
   if (strlen(user_id) > 0) {
     userIDError = !validUID(user_id);
@@ -2913,7 +3844,9 @@ time_t getNtpTime()
         return 0; // indicate failure to caller
       }
 
-      return secsSince1900 - 2208988800UL + timeZone * SECS_PER_HOUR;
+      // Return UTC time (without timezone adjustment)
+      // Timezone will be applied when displaying/using the time
+      return secsSince1900 - 2208988800UL;
     }
   }
   Serial.println("No NTP Response :-(");
@@ -2984,7 +3917,11 @@ void sendHeader(int httpcode) {
   server->sendContent_P("          <ul class='nav nav-pills'>\n");
 #if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
   server->sendContent_P("            <li class='active'>\n");
+#if enableMDNSServices == 1
   server->sendContent_P(("              <a href='http://" + String(host_name) + ".local" + ":" + String(port) + "'>Hostname <span class='badge'>" + String(host_name) + ".local" + ":" + String(port) + "</span></a></li>\n").c_str());
+#else
+  server->sendContent_P(("              <a href='http://" + WiFi.localIP().toString() + ":" + String(port) + "'>Hostname <span class='badge'>" + String(host_name) + ":" + String(port) + "</span></a></li>\n").c_str());
+#endif
 #else
   if (mqtt_client && mqtt_client->connected()) {
   server->sendContent_P("            <li class='active'>\n");
@@ -2998,15 +3935,19 @@ void sendHeader(int httpcode) {
   server->sendContent_P(("              <a href='http://" + WiFi.localIP().toString() + ":" + String(port) + "'>Local <span class='badge'>" + WiFi.localIP().toString() + ":" + String(port) + "</span></a></li>\n").c_str());
   server->sendContent_P("            <li class='active'>\n");
   server->sendContent_P(("              <a href='http://" + WiFi.dnsIP().toString() + "'>DNS <span class='badge'>" + WiFi.dnsIP().toString() + "</span></a></li>\n").c_str());
+#if getExternalIP == 1
   server->sendContent_P("            <li class='active'>\n");
   server->sendContent_P(("              <a href='http://" + externalIP() + ":" + String(port) + "'>External <span class='badge'>" + externalIP() + ":" + String(port) + "</span></a></li>\n").c_str());
+#endif
   server->sendContent_P("            <li class='active'>\n");
   server->sendContent_P(("              <a>MAC <span class='badge'>" + String(WiFi.macAddress()) + "</span></a></li>\n").c_str());
+#if monitorState == 1
   if (deviceState.containsKey(stateKey)) {
     server->sendContent_P("            <li class='active'>\n");
     String currentState = deviceState[stateKey];
     server->sendContent_P(("              <a>Power State <span class='badge'>" + currentState + "</span></a></li>\n").c_str());
   }
+#endif
   server->sendContent_P("          </ul>\n");
       server->sendContent_P("        </div>\n");
       server->sendContent_P("      </div>\n");
@@ -3033,9 +3974,14 @@ void sendFooter() {
   server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>MQTT topics: commands subscribe to '" + String(mqttSub) + "/" + String(host_name) + "/sendir' and device state will be published to '" + String(mqttPub) + "/" + String(host_name) + "/state'.</em></div></div>").c_str());
   server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Device in MQTT mode, mDNS services, NTP, and ArduinoOTA disabled, not compatible with MQTT due to memory limiations</em></div></div>");
 #else
-  server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>" + String(millis()) + "ms uptime; EPOCH " + String(now() - (timeZone * SECS_PER_HOUR)) + "</em> / <em id='jepoch'></em> ( <em id='jdiff'></em> )</div></div>\n").c_str());
+  time_t utcnow = now();  // now() should return UTC (after fixing getNtpTime)
+  time_t timenow = utcnow + (timeZone * SECS_PER_HOUR);  // Local time (timeZone is negative for timezones behind UTC)
+  String timeStr = formatEpochISO(timenow);
+  String gmtStr = formatEpochISO(utcnow);
+  String timezoneOffsetStr = (timeZone >= 0) ? "+" + String(timeZone) : String(timeZone);
+  server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>" + String(millis()) + "ms uptime; Local Time: " + timeStr + " (UTC" + timezoneOffsetStr + "); GMT: " + gmtStr + "; EPOCH " + String(timenow) + "</em> / <em id='jepoch'></em> ( <em id='jdiff'></em> )</div></div>\n").c_str());
   server->sendContent_P("      <script>document.getElementById('jepoch').innerHTML = Math.round((new Date()).getTime() / 1000)</script>");
-  server->sendContent_P(("      <script>document.getElementById('jdiff').innerHTML = Math.abs(Math.round((new Date()).getTime() / 1000) - " + String(now() - (timeZone * SECS_PER_HOUR)) + ")</script>").c_str());
+  server->sendContent_P(("      <script>document.getElementById('jdiff').innerHTML = Math.abs(Math.round((new Date()).getTime() / 1000) - " + String(timenow) + ")</script>").c_str());
   if (strlen(user_id) != 0)
   server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Device secured with SHA256 authentication. Only commands sent and verified with Amazon Alexa and the IR Controller Skill will be processed</em></div></div>");
   if (authError)
@@ -3044,7 +3990,6 @@ void sendFooter() {
   server->sendContent_P(("      <div class='row'><div class='col-md-12'><em>Error - last authentication failed because your timestamps are out of sync, see serial output for debugging details. Timediff: " + String(timeAuthError) + "</em></div></div>").c_str());
   if (externalIPError)
   server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Error - unable to retrieve external IP address, this may be due to bad network settings.</em></div></div>");
-  time_t timenow = now() - (timeZone * SECS_PER_HOUR);
   if (!validEPOCH(timenow))
   server->sendContent_P("      <div class='row'><div class='col-md-12'><em>Error - EPOCH time is inappropriately low, likely connection to external time server has failed, check your network settings</em></div></div>");
   if (userIDError)
@@ -3086,22 +4031,16 @@ void sendHomePage(String message, String header, int type, int httpcode) {
   server->sendContent_P("          <table class='table table-striped' style='table-layout: fixed;'>\n");
   server->sendContent_P("            <thead><tr><th>Sent</th><th>Command</th><th>Type</th><th>Length</th><th>Address</th></tr></thead>\n"); //Title
   server->sendContent_P("            <tbody>\n");
-  if (last_send.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send.timestamp) + "</td><td><code>" + String(last_send.data) + "</code></td><td><code>" + String(last_send.encoding) + "</code></td><td><code>" + String(last_send.bits) + "</code></td><td><code>" + String(last_send.address) + "</code></td></tr>\n").c_str());
-  if (last_send_2.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_2.timestamp) + "</td><td><code>" + String(last_send_2.data) + "</code></td><td><code>" + String(last_send_2.encoding) + "</code></td><td><code>" + String(last_send_2.bits) + "</code></td><td><code>" + String(last_send_2.address) + "</code></td></tr>\n").c_str());
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-  if (last_send_3.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_3.timestamp) + "</td><td><code>" + String(last_send_3.data) + "</code></td><td><code>" + String(last_send_3.encoding) + "</code></td><td><code>" + String(last_send_3.bits) + "</code></td><td><code>" + String(last_send_3.address) + "</code></td></tr>\n").c_str());
-  if (last_send_4.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_4.timestamp) + "</td><td><code>" + String(last_send_4.data) + "</code></td><td><code>" + String(last_send_4.encoding) + "</code></td><td><code>" + String(last_send_4.bits) + "</code></td><td><code>" + String(last_send_4.address) + "</code></td></tr>\n").c_str());
-  if (last_send_5.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td>" + epochToString(last_send_5.timestamp) + "</td><td><code>" + String(last_send_5.data) + "</code></td><td><code>" + String(last_send_5.encoding) + "</code></td><td><code>" + String(last_send_5.bits) + "</code></td><td><code>" + String(last_send_5.address) + "</code></td></tr>\n").c_str());
-  if (!last_send.valid && !last_send_2.valid && !last_send_3.valid && !last_send_4.valid && !last_send_5.valid)
-#else
-  if (!last_send.valid && !last_send_2.valid)
-#endif
-  server->sendContent_P("              <tr><td colspan='5' class='text-center'><em>No codes sent</em></td></tr>");
+  bool hasTransmitted = false;
+  for (int i = 0; i < MAX_TRANSMITTED_HISTORY; i++) {
+    if (last_send[i].valid) {
+      hasTransmitted = true;
+      server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/transmitted?id=" + String(i + 1) + "'>" + epochToString(last_send[i].timestamp) + "</a></td><td><code>" + String(last_send[i].data) + "</code></td><td><code>" + String(last_send[i].encoding) + "</code></td><td><code>" + String(last_send[i].bits) + "</code></td><td><code>" + String(last_send[i].address) + "</code></td></tr>\n").c_str());
+    }
+  }
+  if (!hasTransmitted) {
+    server->sendContent_P("              <tr><td colspan='5' class='text-center'><em>No codes sent</em></td></tr>");
+  }
   server->sendContent_P("            </tbody></table>\n");
   server->sendContent_P("          </div></div>\n");
   server->sendContent_P("      <div class='row'>\n");
@@ -3110,22 +4049,16 @@ void sendHomePage(String message, String header, int type, int httpcode) {
   server->sendContent_P("          <table class='table table-striped' style='table-layout: fixed;'>\n");
   server->sendContent_P("            <thead><tr><th>Received</th><th>Command</th><th>Type</th><th>Length</th><th>Address</th></tr></thead>\n"); //Title
   server->sendContent_P("            <tbody>\n");
-  if (last_recv.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=1'>" + epochToString(last_recv.timestamp) + "</a></td><td><code>" + String(last_recv.data) + "</code></td><td><code>" + String(last_recv.encoding) + "</code></td><td><code>" + String(last_recv.bits) + "</code></td><td><code>" + String(last_recv.address) + "</code></td></tr>\n").c_str());
-  if (last_recv_2.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=2'>" + epochToString(last_recv_2.timestamp) + "</a></td><td><code>" + String(last_recv_2.data) + "</code></td><td><code>" + String(last_recv_2.encoding) + "</code></td><td><code>" + String(last_recv_2.bits) + "</code></td><td><code>" + String(last_recv_2.address) + "</code></td></tr>\n").c_str());
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-  if (last_recv_3.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=3'>" + epochToString(last_recv_3.timestamp) + "</a></td><td><code>" + String(last_recv_3.data) + "</code></td><td><code>" + String(last_recv_3.encoding) + "</code></td><td><code>" + String(last_recv_3.bits) + "</code></td><td><code>" + String(last_recv_3.address) + "</code></td></tr>\n").c_str());
-  if (last_recv_4.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=4'>" + epochToString(last_recv_4.timestamp) + "</a></td><td><code>" + String(last_recv_4.data) + "</code></td><td><code>" + String(last_recv_4.encoding) + "</code></td><td><code>" + String(last_recv_4.bits) + "</code></td><td><code>" + String(last_recv_4.address) + "</code></td></tr>\n").c_str());
-  if (last_recv_5.valid)
-  server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=5'>" + epochToString(last_recv_5.timestamp) + "</a></td><td><code>" + String(last_recv_5.data) + "</code></td><td><code>" + String(last_recv_5.encoding) + "</code></td><td><code>" + String(last_recv_5.bits) + "</code></td><td><code>" + String(last_recv_5.address) + "</code></td></tr>\n").c_str());
-  if (!last_recv.valid && !last_recv_2.valid && !last_recv_3.valid && !last_recv_4.valid && !last_recv_5.valid)
-#else
-  if (!last_recv.valid && !last_recv_2.valid)
-#endif
-  server->sendContent_P("              <tr><td colspan='5' class='text-center'><em>No codes received</em></td></tr>");
+  bool hasReceived = false;
+  for (int i = 0; i < MAX_RECEIVED_HISTORY; i++) {
+    if (last_recv[i].valid) {
+      hasReceived = true;
+      server->sendContent_P(("              <tr class='text-uppercase'><td><a href='/received?id=" + String(i + 1) + "'>" + epochToString(last_recv[i].timestamp) + "</a></td><td><code>" + String(last_recv[i].data) + "</code></td><td><code>" + String(last_recv[i].encoding) + "</code></td><td><code>" + String(last_recv[i].bits) + "</code></td><td><code>" + String(last_recv[i].address) + "</code></td></tr>\n").c_str());
+    }
+  }
+  if (!hasReceived) {
+    server->sendContent_P("              <tr><td colspan='5' class='text-center'><em>No codes received</em></td></tr>");
+  }
   server->sendContent_P("            </tbody></table>\n");
   server->sendContent_P("          </div></div>\n");
   server->sendContent_P("      <div class='row'>\n");
@@ -3203,26 +4136,44 @@ void sendCodePage(Code selCode, int httpcode){
   server->sendContent_P(("            <li><pre>http://" + String(host_name) + ".local:" + String(port) + "/json?plain=[{data:[" + String(selCode.raw) + "],type:'raw',khz:38}]</pre></li>\n").c_str());
   server->sendContent_P("            <li>Local IP <span class='label label-default'>JSON</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:[" + String(selCode.raw) + "],type:'raw',khz:38}]</pre></li>\n").c_str());
+#if getExternalIP == 1
   server->sendContent_P("            <li>External IP <span class='label label-default'>JSON</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + externalIP() + ":" + String(port) + "/json?plain=[{data:[" + String(selCode.raw) + "],type:'raw',khz:38}]</pre></li></ul>\n").c_str());
+#endif
   } else if (String(selCode.encoding) == "PANASONIC" || String(selCode.encoding) == "NEC") {
   //} else if (strtoul(selCode.address, 0, 0) > 0) {
   server->sendContent_P("      <div class='row'>\n");
   server->sendContent_P("        <div class='col-md-12'>\n");
   server->sendContent_P("          <ul class='list-unstyled'>\n");
   server->sendContent_P("            <li>Hostname <span class='label label-default'>MSG</span></li>\n");
+#if enableMDNSServices == 1
   server->sendContent_P(("            <li><pre>http://" + String(host_name) + ".local:" + String(port) + "/msg?code=" + String(selCode.data) + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "&address=" + String(selCode.address) + "</pre></li>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/msg?code=" + String(selCode.data) + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "&address=" + String(selCode.address) + "</pre></li>\n").c_str());
+#endif
   server->sendContent_P("            <li>Local IP <span class='label label-default'>MSG</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/msg?code=" + String(selCode.data) + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "&address=" + String(selCode.address) + "</pre></li>\n").c_str());
   server->sendContent_P("            <li>External IP <span class='label label-default'>MSG</span></li>\n");
+#if getExternalIP == 1
   server->sendContent_P(("            <li><pre>http://" + externalIP() + ":" + String(port) + "/msg?code=" + selCode.data + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "&address=" + String(selCode.address) + "</pre></li></ul>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/msg?code=" + selCode.data + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "&address=" + String(selCode.address) + "</pre></li></ul>\n").c_str());
+#endif
   server->sendContent_P("          <ul class='list-unstyled'>\n");
   server->sendContent_P("            <li>Hostname <span class='label label-default'>JSON</span></li>\n");
+#if enableMDNSServices == 1
   server->sendContent_P(("            <li><pre>http://" + String(host_name) + ".local:" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + ",address:'" + String(selCode.address) + "'}]</pre></li>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + ",address:'" + String(selCode.address) + "'}]</pre></li>\n").c_str());
+#endif
   server->sendContent_P("            <li>Local IP <span class='label label-default'>JSON</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + ",address:'" + String(selCode.address) + "'}]</pre></li>\n").c_str());
   server->sendContent_P("            <li>External IP <span class='label label-default'>JSON</span></li>\n");
+#if getExternalIP == 1
   server->sendContent_P(("            <li><pre>http://" + externalIP() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + ",address:'" + String(selCode.address) + "'}]</pre></li></ul>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + ",address:'" + String(selCode.address) + "'}]</pre></li></ul>\n").c_str());
+#endif
   } else {
   server->sendContent_P("      <div class='row'>\n");
   server->sendContent_P("        <div class='col-md-12'>\n");
@@ -3232,14 +4183,22 @@ void sendCodePage(Code selCode, int httpcode){
   server->sendContent_P("            <li>Local IP <span class='label label-default'>MSG</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/msg?code=" + String(selCode.data) + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "</pre></li>\n").c_str());
   server->sendContent_P("            <li>External IP <span class='label label-default'>MSG</span></li>\n");
+#if getExternalIP == 1
   server->sendContent_P(("            <li><pre>http://" + externalIP() + ":" + String(port) + "/msg?code=" + selCode.data + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "</pre></li></ul>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/msg?code=" + selCode.data + ":" + String(selCode.encoding) + ":" + String(selCode.bits) + "</pre></li></ul>\n").c_str());
+#endif
   server->sendContent_P("          <ul class='list-unstyled'>\n");
   server->sendContent_P("            <li>Hostname <span class='label label-default'>JSON</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + String(host_name) + ".local:" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + "}]</pre></li>\n").c_str());
   server->sendContent_P("            <li>Local IP <span class='label label-default'>JSON</span></li>\n");
   server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + "}]</pre></li>\n").c_str());
   server->sendContent_P("            <li>External IP <span class='label label-default'>JSON</span></li>\n");
+#if getExternalIP == 1
   server->sendContent_P(("            <li><pre>http://" + externalIP() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + "}]</pre></li></ul>\n").c_str());
+#else
+  server->sendContent_P(("            <li><pre>http://" + WiFi.localIP().toString() + ":" + String(port) + "/json?plain=[{data:'" + String(selCode.data) + "',type:'" + String(selCode.encoding) + "',length:" + String(selCode.bits) + "}]</pre></li></ul>\n").c_str());
+#endif
   }
   server->sendContent_P("        </div>\n");
   server->sendContent_P("     </div>\n");
@@ -3261,19 +4220,14 @@ int rokuCommand(String ip, String data, int repeat, int rdelay) {
     Serial.println(url);
     Serial.println("Sending roku command");
   
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-    copyCode(last_send_4, last_send_5);
-    copyCode(last_send_3, last_send_4);
-    copyCode(last_send_2, last_send_3);
-#endif
-    copyCode(last_send, last_send_2);
-  
-    strncpy(last_send.data, data.c_str(), 40);
-    last_send.bits = 1;
-    strncpy(last_send.encoding, "roku", 14);
-    strncpy(last_send.address, ip.c_str(), 20);
-    last_send.timestamp = now();
-    last_send.valid = true;
+    // Shift array and store the most recent transmitted code
+    shiftCodeArray(last_send, MAX_TRANSMITTED_HISTORY);
+    strncpy(last_send[0].data, data.c_str(), 40);
+    last_send[0].bits = 1;
+    strncpy(last_send[0].encoding, "roku", 14);
+    strncpy(last_send[0].address, ip.c_str(), 20);
+    last_send[0].timestamp = now();
+    last_send[0].valid = true;
   
     output = http.POST("");
     if (output < 0 && retry) {
@@ -3543,19 +4497,14 @@ void irblast(String type, String dataStr, unsigned int len, int rdelay, int puls
 
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-  copyCode(last_send_4, last_send_5);
-  copyCode(last_send_3, last_send_4);
-  copyCode(last_send_2, last_send_3);
-#endif
-  copyCode(last_send, last_send_2);
-
-  strncpy(last_send.data, dataStr.c_str(), 40);
-  last_send.bits = len;
-  strncpy(last_send.encoding, type.c_str(), 14);
-  strncpy(last_send.address, ("0x" + String(address, HEX)).c_str(), 20);
-  last_send.timestamp = now();
-  last_send.valid = true;
+  // Shift array and store the most recent transmitted code
+  shiftCodeArray(last_send, MAX_TRANSMITTED_HISTORY);
+  strncpy(last_send[0].data, dataStr.c_str(), 40);
+  last_send[0].bits = len;
+  strncpy(last_send[0].encoding, type.c_str(), 14);
+  strncpy(last_send[0].address, ("0x" + String(address, HEX)).c_str(), 20);
+  last_send[0].timestamp = now();
+  last_send[0].valid = true;
 
   // Check for on_transmit triggers - match using normalized string format (data:encoding:bits)
   // This is more reliable than converting to uint64_t and avoids case/format issues
@@ -3622,19 +4571,14 @@ void pronto(JsonArray &pronto, int rdelay, int pulse, int pdelay, int repeat, IR
   }
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-  copyCode(last_send_4, last_send_5);
-  copyCode(last_send_3, last_send_4);
-  copyCode(last_send_2, last_send_3);
-#endif
-  copyCode(last_send, last_send_2);
-
-  strncpy(last_send.data, "", 40);
-  last_send.bits = psize;
-  strncpy(last_send.encoding, "PRONTO", 14);
-  strncpy(last_send.address, "0x0", 20);
-  last_send.timestamp = now();
-  last_send.valid = true;
+  // Shift array and store the most recent transmitted code
+  shiftCodeArray(last_send, MAX_TRANSMITTED_HISTORY);
+  strncpy(last_send[0].data, "", 40);
+  last_send[0].bits = psize;
+  strncpy(last_send[0].encoding, "PRONTO", 14);
+  strncpy(last_send[0].address, "0x0", 20);
+  last_send[0].timestamp = now();
+  last_send[0].valid = true;
 
   resetReceive();
 }
@@ -3662,19 +4606,14 @@ void rawblast(JsonArray &raw, int khz, int rdelay, int pulse, int pdelay, int re
 
   Serial.println("Transmission complete");
 
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)
-  copyCode(last_send_4, last_send_5);
-  copyCode(last_send_3, last_send_4);
-  copyCode(last_send_2, last_send_3);
-#endif
-  copyCode(last_send, last_send_2);
-
-  strncpy(last_send.data, "", 40);
-  last_send.bits = raw.size();
-  strncpy(last_send.encoding, "RAW", 14);
-  strncpy(last_send.address, "0x0", 20);
-  last_send.timestamp = now();
-  last_send.valid = true;
+  // Shift array and store the most recent transmitted code
+  shiftCodeArray(last_send, MAX_TRANSMITTED_HISTORY);
+  strncpy(last_send[0].data, "", 40);
+  last_send[0].bits = raw.size();
+  strncpy(last_send[0].encoding, "RAW", 14);
+  strncpy(last_send[0].address, "0x0", 20);
+  last_send[0].timestamp = now();
+  last_send[0].valid = true;
 
   resetReceive();
 }
@@ -3729,6 +4668,14 @@ void copyCode (Code& c1, Code& c2) {
   c2.valid = c1.valid;
 }
 
+// Shift array elements to make room for new code at index 0
+// Shifts from end to beginning: arr[size-1] -> arr[size-2] -> ... -> arr[1] -> arr[0]
+void shiftCodeArray(Code* arr, int size) {
+  for (int i = size - 1; i > 0; i--) {
+    copyCode(arr[i - 1], arr[i]);
+  }
+}
+
 void loop() {
   // Serial.println(ESP.getFreeHeap());
 #if enabledMQTT == 1
@@ -3761,8 +4708,10 @@ void loop() {
   // Process running sequences (non-blocking)
   processSequences();
   
-  // Check time-based triggers (time_of_day and periodical)
+  // Check time-based triggers (time_of_day, periodical, and device_online)
   static unsigned long lastTriggerCheck = 0;
+  static unsigned long lastPingCheck = 0;
+  static bool initialPingCheckDone = false;
   unsigned long currentMillis = millis();
   if (currentMillis - lastTriggerCheck > 1000) { // Check every second
     lastTriggerCheck = currentMillis;
@@ -3770,9 +4719,17 @@ void loop() {
     if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) {
       // Skip trigger check if file system not available
     } else {
-      DynamicJsonDocument docs(8192);
+      // Calculate document size dynamically to avoid NoMemory errors
       File f = LittleFS.open("/sequences.json", "r");
       if (f) {
+        size_t fileSize = f.size();
+        size_t calculatedCapacity = (size_t)(fileSize * 1.2); // Add 20% overhead
+        size_t docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384; // Cap at 16KB
+        if (docCapacity < 1024) docCapacity = 1024; // Minimum 1KB
+        f.close();
+        
+        f = LittleFS.open("/sequences.json", "r");
+        DynamicJsonDocument docs(docCapacity);
         DeserializationError err = deserializeJson(docs, f);
         f.close();
         if (!err && docs.is<JsonArray>()) {
@@ -3821,10 +4778,12 @@ void loop() {
               if (triggerTime.length() >= 5) { // Format: "HH:MM"
                 int triggerHour = triggerTime.substring(0, 2).toInt();
                 int triggerMinute = triggerTime.substring(3, 5).toInt();
-                time_t currentTime = ::now(); // Use :: to explicitly call TimeLib function
-                if (currentTime > 0) { // Only if time is valid
-                  int currentHour = ::hour(currentTime); // Use :: to explicitly call TimeLib function
-                  int currentMinute = ::minute(currentTime); // Use :: to explicitly call TimeLib function
+                time_t utcTime = ::now(); // Use :: to explicitly call TimeLib function (returns UTC)
+                if (utcTime > 0) { // Only if time is valid
+                  // Convert UTC to local time
+                  time_t localTime = utcTime + (timeZone * SECS_PER_HOUR);
+                  int currentHour = ::hour(localTime); // Use local time
+                  int currentMinute = ::minute(localTime); // Use local time
                   
                   // Check if it's the right time (within 1 minute window)
                   if (currentHour == triggerHour && currentMinute == triggerMinute) {
@@ -3835,13 +4794,18 @@ void loop() {
                           sequenceStates[j].startupTriggered) {
                         // Check if last trigger was in the same minute
                         time_t lastTriggerTime = (time_t)(sequenceStates[j].lastPeriodicTrigger);
-                        if (lastTriggerTime > 0 && 
-                            ::hour(lastTriggerTime) == currentHour &&
-                            ::minute(lastTriggerTime) == currentMinute &&
-                            ::day(currentTime) == ::day(lastTriggerTime) &&
-                            ::month(currentTime) == ::month(lastTriggerTime) &&
-                            ::year(currentTime) == ::year(lastTriggerTime)) {
-                          alreadyTriggered = true;
+                        if (lastTriggerTime > 0) {
+                          // Convert last trigger time to local time for comparison
+                          time_t lastTriggerLocalTime = lastTriggerTime + (timeZone * SECS_PER_HOUR);
+                          if (::hour(lastTriggerLocalTime) == currentHour &&
+                              ::minute(lastTriggerLocalTime) == currentMinute &&
+                              ::day(localTime) == ::day(lastTriggerLocalTime) &&
+                              ::month(localTime) == ::month(lastTriggerLocalTime) &&
+                              ::year(localTime) == ::year(lastTriggerLocalTime)) {
+                            alreadyTriggered = true;
+                          } else {
+                            sequenceStates[j].startupTriggered = false;
+                          }
                         } else {
                           sequenceStates[j].startupTriggered = false;
                         }
@@ -3855,7 +4819,7 @@ void loop() {
                       for (size_t j = 0; j < sequenceStates.size(); j++) {
                         if (sequenceStates[j].sequenceIndex == static_cast<int>(i)) {
                           sequenceStates[j].startupTriggered = true;
-                          sequenceStates[j].lastPeriodicTrigger = (unsigned long)currentTime;
+                          sequenceStates[j].lastPeriodicTrigger = (unsigned long)utcTime;
                           found = true;
                           break;
                         }
@@ -3865,11 +4829,100 @@ void loop() {
                         SequenceState state;
                         state.sequenceIndex = i;
                         state.startupTriggered = true;
-                        state.lastPeriodicTrigger = (unsigned long)currentTime;
+                        state.lastPeriodicTrigger = (unsigned long)utcTime;
                         state.state = "waiting";
                         sequenceStates.push_back(state);
                       }
                     }
+                  }
+                }
+              }
+            }
+            
+            // Check device_online triggers (ping-based)
+            if (trigger == "device_online") {
+              String triggerIP = seq["trigger_ip"] | "";
+              if (triggerIP.length() > 0) {
+                // Check immediately on startup (first time), then at configured intervals
+                bool shouldCheck = !initialPingCheckDone || 
+                                  (currentMillis - lastPingCheck >= (unsigned long)(pingInterval * 1000));
+                
+                if (shouldCheck) {
+                  if (!initialPingCheckDone) {
+                    initialPingCheckDone = true;
+                    Serial.println("Initial device online check on startup");
+                  }
+                  lastPingCheck = currentMillis;
+                  
+                  IPAddress targetIP;
+                  if (targetIP.fromString(triggerIP)) {
+                    // Find or create sequence state for tracking device online status
+                    bool found = false;
+                    bool isFirstCheck = false;
+                    SequenceState* trackingState = nullptr;
+                    for (size_t j = 0; j < sequenceStates.size(); j++) {
+                      if (sequenceStates[j].sequenceIndex == static_cast<int>(i) && 
+                          sequenceStates[j].state == "waiting") {
+                        trackingState = &sequenceStates[j];
+                        found = true;
+                        break;
+                      }
+                    }
+                    if (!found) {
+                      // First time, create waiting state for tracking
+                      SequenceState state;
+                      state.sequenceIndex = i;
+                      state.state = "waiting";
+                      state.lastPeriodicTrigger = 2; // Use 2 to indicate "unknown/initial" state (0=offline, 1=online, 2=unknown)
+                      sequenceStates.push_back(state);
+                      trackingState = &sequenceStates[sequenceStates.size() - 1];
+                      isFirstCheck = true;
+                    }
+                    
+                    // Check if device is online using ICMP ping (more reliable than TCP connection test)
+                    yield(); // Prevent watchdog reset
+                    bool isOnline = Ping.ping(targetIP, 1); // Send 1 ping packet
+                    yield();
+                    
+                    if (isOnline) {
+                      Serial.println(String("Device ") + triggerIP + " is online (ping successful)");
+                    } else {
+                      // Log failure for debugging (but not every time to avoid spam)
+                      static unsigned long lastLogTime = 0;
+                      if (currentMillis - lastLogTime > 10000) { // Log every 10 seconds max
+                        Serial.println(String("Device ") + triggerIP + " appears offline (ping failed)");
+                        lastLogTime = currentMillis;
+                      }
+                    }
+                    
+                    if (trackingState) {
+                      unsigned long lastState = trackingState->lastPeriodicTrigger;
+                      
+                      // On first check (state == 2), just set the initial state without triggering
+                      if (lastState == 2 || isFirstCheck) {
+                        // This is the very first check - set initial state without triggering
+                        if (isOnline) {
+                          trackingState->lastPeriodicTrigger = 1; // Mark as online (was already online)
+                          Serial.println(String("Device ") + triggerIP + " is already online (no trigger on startup)");
+                        } else {
+                          trackingState->lastPeriodicTrigger = 0; // Mark as offline
+                          Serial.println(String("Device ") + triggerIP + " is offline (will trigger when it comes online)");
+                        }
+                      } else {
+                        // Subsequent checks - trigger only when device transitions from offline to online
+                        if (isOnline && lastState == 0) {
+                          Serial.println(String("Device ") + triggerIP + " came online, triggering sequence " + String(i));
+                          trackingState->lastPeriodicTrigger = 1; // Mark as online
+                          startSequence(i);
+                        } else if (!isOnline && lastState == 1) {
+                          // Device went offline, reset state
+                          Serial.println(String("Device ") + triggerIP + " went offline");
+                          trackingState->lastPeriodicTrigger = 0; // Mark as offline
+                        }
+                      }
+                    }
+                  } else {
+                    Serial.println(String("Invalid IP address for ping trigger: ") + triggerIP);
                   }
                 }
               }
@@ -3886,24 +4939,19 @@ void loop() {
     Serial.println("Signal received:");
     fullCode(&results);                                           // Print the singleline value
     dumpCode(&results);                                           // Output the results as source code
-#if enabledMQTT == 0 || (enabledMQTT == 1 && disableTLS == 1)                                              // Save memory by only caching the last 2 commands in MQTT mode
-    copyCode(last_recv_4, last_recv_5);                           // Pass
-    copyCode(last_recv_3, last_recv_4);                           // Pass
-    copyCode(last_recv_2, last_recv_3);                           // Pass
-#endif
-    copyCode(last_recv, last_recv_2);                             // Pass
-    cvrtCode(last_recv, &results);                                // Store the results
-    last_recv.timestamp = ::now();                                  // Set the new update time (use :: to call TimeLib function)
-    last_recv.valid = true;
+    shiftCodeArray(last_recv, MAX_RECEIVED_HISTORY);                  // Shift array to make room for new code
+    cvrtCode(last_recv[0], &results);                             // Store the results at index 0
+    last_recv[0].timestamp = ::now();                             // Set the new update time (use :: to call TimeLib function)
+    last_recv[0].valid = true;
     
     // Check for on_receive triggers - match using normalized string format (data:encoding:bits)
     // This is more reliable than converting to uint64_t and avoids case/format issues
     // Create normalized string for received code (uppercase for case-insensitive comparison)
-    String receivedData = String(last_recv.data);
-    String receivedEncoding = String(last_recv.encoding);
+    String receivedData = String(last_recv[0].data);
+    String receivedEncoding = String(last_recv[0].encoding);
     receivedData.toUpperCase();
     receivedEncoding.toUpperCase();
-    String receivedNormalized = receivedData + ":" + receivedEncoding + ":" + String(last_recv.bits);
+    String receivedNormalized = receivedData + ":" + receivedEncoding + ":" + String(last_recv[0].bits);
     
     DynamicJsonDocument cmdDocs(4096);
     if (LittleFS.exists("/commands.json")) {
