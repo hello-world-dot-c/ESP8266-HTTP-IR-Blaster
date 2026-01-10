@@ -660,11 +660,9 @@ bool setupWifiSerial(bool resetConf) {
         }
         Serial.print(" [Enter to skip]: ");
         String newHostname = readSerialLine(30000);
-        bool hostnameChanged = false;
         if (newHostname.length() > 0) {
           if (newHostname.length() < 20) {
             newHostname.toCharArray(host_name, 20);
-            hostnameChanged = true;
             Serial.println();
             Serial.println("Hostname updated to " + String(host_name));
           } else {
@@ -683,12 +681,10 @@ bool setupWifiSerial(bool resetConf) {
         Serial.print(" (current: " + String(timeZone) + ")");
         Serial.print(" [Enter to skip]: ");
         String timezoneStr = readSerialLine(30000);
-        bool timezoneChanged = false;
         if (timezoneStr.length() > 0) {
           int newTimezone = timezoneStr.toInt();
           if (newTimezone >= -12 && newTimezone <= 14) {
             timeZone = newTimezone;
-            timezoneChanged = true;
             Serial.println();
             Serial.println("Timezone updated to " + String(timeZone));
           } else {
@@ -708,12 +704,10 @@ bool setupWifiSerial(bool resetConf) {
         Serial.print(" (current: " + String(pingInterval) + ")");
         Serial.print(" [Enter to skip]: ");
         String pingIntervalStr = readSerialLine(30000);
-        bool pingIntervalChanged = false;
         if (pingIntervalStr.length() > 0) {
           int newPingInterval = pingIntervalStr.toInt();
           if (newPingInterval >= 5 && newPingInterval <= 300) {
             pingInterval = newPingInterval;
-            pingIntervalChanged = true;
             Serial.println();
             Serial.println("Ping interval updated to " + String(pingInterval) + " seconds");
           } else {
@@ -986,6 +980,8 @@ void sendSequenceForm(int editId) {
     triggerParam = String(seqObj["trigger_period"] | 0);
   } else if (seqObj.containsKey("trigger_ip")) {
     triggerParam = String(seqObj["trigger_ip"] | "");
+  } else if (seqObj.containsKey("trigger_power_state")) {
+    triggerParam = String(seqObj["trigger_power_state"] | "");
   }
 
   server->sendContent_P("<form method='POST' action='/savesequence'>");
@@ -1019,6 +1015,9 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("<option value='device_offline'");
   if (trigger == "device_offline") server->sendContent_P(" selected");
   server->sendContent_P(">Device Offline (Ping)</option>");
+  server->sendContent_P("<option value='device_power_state'");
+  if (trigger == "device_power_state") server->sendContent_P(" selected");
+  server->sendContent_P(">Device Power State</option>");
   server->sendContent_P("</select></div>");
 
   // Trigger parameter area
@@ -1052,6 +1051,15 @@ void sendSequenceForm(int editId) {
     server->sendContent((String(" value='") + triggerParam + "'").c_str());
   }
   server->sendContent_P(">");
+  // Power state selector for device_power_state
+  server->sendContent_P("<select class='form-control' name='trigger_power_state' id='triggerPowerStateInput' style='display:none;'>");
+  server->sendContent_P("<option value='on'");
+  if (trigger == "device_power_state" && triggerParam == "on") server->sendContent_P(" selected");
+  server->sendContent_P(">On</option>");
+  server->sendContent_P("<option value='off'");
+  if (trigger == "device_power_state" && triggerParam == "off") server->sendContent_P(" selected");
+  server->sendContent_P(">Off</option>");
+  server->sendContent_P("</select>");
   server->sendContent_P("</div>");
 
   // Elements
@@ -1100,6 +1108,7 @@ void sendSequenceForm(int editId) {
       server->sendContent_P(">");
 
       // Command select - show only for "transmit" or "wait_for_receive" actions
+      // Always include in form (even when hidden) to preserve value on submit
       server->sendContent_P("<select class='form-control' name='element_cmd_index[]'");
       if (action == "transmit" || action == "wait_for_receive") {
         server->sendContent_P(" style='display:inline-block; width:200px; margin-left:10px;'");
@@ -1107,7 +1116,9 @@ void sendSequenceForm(int editId) {
         server->sendContent_P(" style='display:none;'");
       }
       server->sendContent_P(">");
-      server->sendContent_P("<option value='-1'>Select Command</option>");
+      server->sendContent_P("<option value='-1'");
+      if (cmdIdx == -1) server->sendContent_P(" selected");
+      server->sendContent_P(">Select Command</option>");
       for (size_t j = 0; j < cmdNames.size(); j++) {
         String cmdName = cmdNames[j];
         server->sendContent((String("<option value='") + String(j) + "'").c_str());
@@ -1202,12 +1213,14 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("var ti=document.getElementById('triggerTimeInput');");
   server->sendContent_P("var pi=document.getElementById('triggerPeriodInput');");
   server->sendContent_P("var ipi=document.getElementById('triggerIpInput');");
+  server->sendContent_P("var psi=document.getElementById('triggerPowerStateInput');");
   server->sendContent_P("var l=document.getElementById('triggerParamLabel');");
-  server->sendContent_P("cs.style.display='none';ti.style.display='none';pi.style.display='none';ipi.style.display='none';");
+  server->sendContent_P("cs.style.display='none';ti.style.display='none';pi.style.display='none';ipi.style.display='none';psi.style.display='none';");
   server->sendContent_P("if(t=='on_receive'||t=='on_transmit'){g.style.display='block';l.innerHTML='Command:';cs.style.display='block';}");
   server->sendContent_P("else if(t=='time_of_day'){g.style.display='block';l.innerHTML='Time (24h):';ti.style.display='block';}");
   server->sendContent_P("else if(t=='periodical'){g.style.display='block';l.innerHTML='Every (seconds):';pi.style.display='block';}");
   server->sendContent_P("else if(t=='device_online'||t=='device_offline'){g.style.display='block';l.innerHTML='Device IP Address:';ipi.style.display='block';}");
+  server->sendContent_P("else if(t=='device_power_state'){g.style.display='block';l.innerHTML='Power State:';psi.style.display='block';}");
   server->sendContent_P("else{g.style.display='none';}}");
   server->sendContent_P("function addElement(){");
   server->sendContent_P("  var c=document.getElementById('elementsContainer');");
@@ -1883,6 +1896,13 @@ void processSequences() {
 
   if (!LittleFS.begin() || !LittleFS.exists("/sequences.json")) return;
   
+  // Reset static logging flag for new processing cycle
+  static unsigned long lastLogReset = 0;
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastLogReset > 5000) { // Reset every 5 seconds
+    lastLogReset = currentMillis;
+  }
+  
   File f = LittleFS.open("/sequences.json", "r");
   if (!f) return;
 
@@ -1911,11 +1931,36 @@ void processSequences() {
       if (!cerr && cmdDocs.is<JsonArray>()) {
         cmdArray = cmdDocs.as<JsonArray>();
         commandsLoaded = true;
+        // Only log once per session to avoid spam
+        static bool loggedCommandsLoaded = false;
+        if (!loggedCommandsLoaded) {
+          Serial.println(String("processSequences: loaded ") + String(cmdArray.size()) + " commands");
+          loggedCommandsLoaded = true;
+        }
+      } else {
+        // Only log errors once to avoid spam
+        static bool loggedParseError = false;
+        if (!loggedParseError) {
+          Serial.println(String("processSequences: failed to parse commands.json, error=") + String(cerr.c_str()));
+          loggedParseError = true;
+        }
+      }
+    } else {
+      // Only log errors once to avoid spam
+      static bool loggedOpenError = false;
+      if (!loggedOpenError) {
+        Serial.println("processSequences: failed to open /commands.json");
+        loggedOpenError = true;
       }
     }
+  } else {
+    // Only log once to avoid spam
+    static bool loggedMissingFile = false;
+    if (!loggedMissingFile) {
+      Serial.println("processSequences: /commands.json does not exist");
+      loggedMissingFile = true;
+    }
   }
-  
-  unsigned long currentMillis = millis();
   
   // Process each running sequence
   for (size_t i = 0; i < sequenceStates.size(); i++) {
@@ -2029,8 +2074,19 @@ void processSequences() {
         // Move to next element after transmit
         state.currentElement++;
       } else {
-        // Invalid command, skip this element
-        Serial.println("Sequence: invalid command index, skipping");
+        // Invalid command index - skip this element
+        // Log error once per sequence to avoid spam
+        static int lastLoggedSeqIdx = -1;
+        if (lastLoggedSeqIdx != state.sequenceIndex) {
+          Serial.print("Sequence: invalid command index in transmit action, skipping. cmdIdx=");
+          Serial.print(cmdIdx);
+          Serial.print(", cmdArray.size()=");
+          Serial.print(cmdArray.size());
+          Serial.print(", commandsLoaded=");
+          Serial.println(commandsLoaded ? "true" : "false");
+          Serial.println("Note: Edit the sequence and select valid commands for transmit actions.");
+          lastLoggedSeqIdx = state.sequenceIndex;
+        }
         state.currentElement++;
       }
       continue;
@@ -2931,8 +2987,9 @@ void setup() {
       return;
     }
     
-    // Estimate new sequence size: name + trigger + elements (each ~50 bytes) + overhead
-    size_t newSequenceSize = name.length() + trigger.length() + (elementCount * 50) + 300;
+    // Estimate new sequence size: name + trigger + elements (each ~80 bytes to be safe) + overhead
+    // Each element can have: action, value, cmd_index, sequence_index - estimate conservatively
+    size_t newSequenceSize = name.length() + trigger.length() + (elementCount * 80) + 400;
 
     // Calculate required capacity dynamically
     size_t docCapacity = 4096; // default
@@ -2942,11 +2999,12 @@ void setup() {
       if (f) {
         existingSize = f.size();
         f.close();
-        // Calculate capacity: existing size + new sequence + 30% overhead
-        size_t calculatedCapacity = (size_t)((existingSize + newSequenceSize) * 1.3);
-        // Cap at 16KB to avoid memory issues, minimum 1KB
+        yield(); // Feed watchdog after file operation
+        // Calculate capacity: existing size + new sequence + 40% overhead (more conservative)
+        size_t calculatedCapacity = (size_t)((existingSize + newSequenceSize) * 1.4);
+        // Cap at 16KB to avoid memory issues, minimum 2KB for larger sequences
         docCapacity = (calculatedCapacity < 16384) ? calculatedCapacity : 16384;
-        if (docCapacity < 1024) docCapacity = 1024;
+        if (docCapacity < 2048) docCapacity = 2048; // Increased minimum for safety
         
         Serial.print("savesequence: elementCount=");
         Serial.print(elementCount);
@@ -3017,6 +3075,7 @@ void setup() {
     seq.remove("trigger_time");
     seq.remove("trigger_period");
     seq.remove("trigger_ip");
+    seq.remove("trigger_power_state");
 
     if (trigger == "on_receive" || trigger == "on_transmit") {
       int trigger_cmd_index = server->hasArg("trigger_cmd_index") ? server->arg("trigger_cmd_index").toInt() : -1;
@@ -3030,6 +3089,9 @@ void setup() {
     } else if (trigger == "device_online" || trigger == "device_offline") {
       String trigger_ip = server->arg("trigger_ip");
       seq["trigger_ip"] = trigger_ip;
+    } else if (trigger == "device_power_state") {
+      String trigger_power_state = server->arg("trigger_power_state");
+      seq["trigger_power_state"] = trigger_power_state;
     }
 
     // Elements: process directly to avoid stack overflow from large String arrays
@@ -3084,6 +3146,14 @@ void setup() {
             ci = ciStr.toInt();
           }
         }
+        // Validate command index - must be >= 0 for transmit/wait_for_receive actions
+        if (ci < 0) {
+          // Invalid command index - skip this element (don't add it to the sequence)
+          Serial.print(String("savesequence: skipping ") + action + " element ");
+          Serial.print(i);
+          Serial.println(" with invalid command index (not selected)");
+          continue; // Skip adding this element to the sequence
+        }
         el["cmd_index"] = ci;
       } else if (action == "run_sequence") {
         int si = -1;
@@ -3102,7 +3172,10 @@ void setup() {
       File wf = LittleFS.open("/sequences.json","w");
       if (wf) {
         yield(); // Feed watchdog before serialization
+        // Use streaming serialization to reduce memory pressure
         size_t bytesWritten = serializeJson(docs, wf);
+        yield(); // Feed watchdog during file write
+        wf.flush(); // Ensure data is written
         wf.close();
         yield(); // Feed watchdog after file write
         Serial.print("savesequence: wrote ");
@@ -5016,6 +5089,87 @@ void loop() {
                     }
                   } else {
                     Serial.println(String("Invalid IP address for ping trigger: ") + triggerIP);
+                  }
+                }
+              }
+            }
+            
+            // Check device_power_state triggers (using GPIO pin state monitoring)
+            if (trigger == "device_power_state" && monitorState) {
+              String triggerPowerState = seq["trigger_power_state"] | "";
+              if (triggerPowerState.length() > 0 && (triggerPowerState == "on" || triggerPowerState == "off")) {
+                // Find or create sequence state for tracking power state
+                bool found = false;
+                bool isFirstCheck = false;
+                SequenceState* trackingState = nullptr;
+                for (size_t j = 0; j < sequenceStates.size(); j++) {
+                  if (sequenceStates[j].sequenceIndex == static_cast<int>(i) && 
+                      sequenceStates[j].state == "waiting") {
+                    trackingState = &sequenceStates[j];
+                    found = true;
+                    break;
+                  }
+                }
+                if (!found) {
+                  // First time, create waiting state for tracking
+                  SequenceState state;
+                  state.sequenceIndex = i;
+                  state.state = "waiting";
+                  state.lastPeriodicTrigger = 2; // Use 2 to indicate "unknown/initial" state (0=off, 1=on, 2=unknown)
+                  sequenceStates.push_back(state);
+                  trackingState = &sequenceStates[sequenceStates.size() - 1];
+                  isFirstCheck = true;
+                }
+                
+                // Read current power state
+                yield(); // Prevent watchdog reset
+                readState();
+                yield();
+                
+                String currentState = deviceState[stateKey] | "";
+                bool isOn = (currentState == "on");
+                bool isOff = (currentState == "off");
+                
+                if (trackingState) {
+                  unsigned long lastState = trackingState->lastPeriodicTrigger;
+                  
+                  // On first check (state == 2), just set the initial state without triggering
+                  if (lastState == 2 || isFirstCheck) {
+                    // This is the very first check - set initial state without triggering
+                    if (isOn) {
+                      trackingState->lastPeriodicTrigger = 1; // Mark as on (was already on)
+                      Serial.println(String("Power state is already ") + currentState + " (no trigger on startup)");
+                    } else if (isOff) {
+                      trackingState->lastPeriodicTrigger = 0; // Mark as off (was already off)
+                      Serial.println(String("Power state is already ") + currentState + " (no trigger on startup)");
+                    } else {
+                      // State not yet determined, keep as unknown
+                      trackingState->lastPeriodicTrigger = 2;
+                    }
+                  } else {
+                    // Subsequent checks - trigger only when state transitions to the selected value
+                    bool shouldTrigger = false;
+                    
+                    if (triggerPowerState == "on" && isOn && lastState == 0) {
+                      // Transitioned from off to on, and we're watching for "on"
+                      shouldTrigger = true;
+                      trackingState->lastPeriodicTrigger = 1; // Mark as on
+                    } else if (triggerPowerState == "off" && isOff && lastState == 1) {
+                      // Transitioned from on to off, and we're watching for "off"
+                      shouldTrigger = true;
+                      trackingState->lastPeriodicTrigger = 0; // Mark as off
+                    } else if (isOn && lastState != 1) {
+                      // State changed to on (update tracking)
+                      trackingState->lastPeriodicTrigger = 1;
+                    } else if (isOff && lastState != 0) {
+                      // State changed to off (update tracking)
+                      trackingState->lastPeriodicTrigger = 0;
+                    }
+                    
+                    if (shouldTrigger) {
+                      Serial.println(String("Power state changed to ") + triggerPowerState + ", triggering sequence " + String(i));
+                      startSequence(i);
+                    }
                   }
                 }
               }
