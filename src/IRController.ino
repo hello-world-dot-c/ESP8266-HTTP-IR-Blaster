@@ -1016,6 +1016,9 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("<option value='device_online'");
   if (trigger == "device_online") server->sendContent_P(" selected");
   server->sendContent_P(">Device Online (Ping)</option>");
+  server->sendContent_P("<option value='device_offline'");
+  if (trigger == "device_offline") server->sendContent_P(" selected");
+  server->sendContent_P(">Device Offline (Ping)</option>");
   server->sendContent_P("</select></div>");
 
   // Trigger parameter area
@@ -1043,9 +1046,9 @@ void sendSequenceForm(int editId) {
     server->sendContent((String(" value='") + triggerParam + "'").c_str());
   }
   server->sendContent_P(">");
-  // IP address input for device_online
+  // IP address input for device_online and device_offline
   server->sendContent_P("<input type='text' class='form-control' name='trigger_ip' id='triggerIpInput' style='display:none;' placeholder='192.168.1.100'");
-  if (trigger == "device_online" && triggerParam.length() > 0) {
+  if ((trigger == "device_online" || trigger == "device_offline") && triggerParam.length() > 0) {
     server->sendContent((String(" value='") + triggerParam + "'").c_str());
   }
   server->sendContent_P(">");
@@ -1204,7 +1207,7 @@ void sendSequenceForm(int editId) {
   server->sendContent_P("if(t=='on_receive'||t=='on_transmit'){g.style.display='block';l.innerHTML='Command:';cs.style.display='block';}");
   server->sendContent_P("else if(t=='time_of_day'){g.style.display='block';l.innerHTML='Time (24h):';ti.style.display='block';}");
   server->sendContent_P("else if(t=='periodical'){g.style.display='block';l.innerHTML='Every (seconds):';pi.style.display='block';}");
-  server->sendContent_P("else if(t=='device_online'){g.style.display='block';l.innerHTML='Device IP Address:';ipi.style.display='block';}");
+  server->sendContent_P("else if(t=='device_online'||t=='device_offline'){g.style.display='block';l.innerHTML='Device IP Address:';ipi.style.display='block';}");
   server->sendContent_P("else{g.style.display='none';}}");
   server->sendContent_P("function addElement(){");
   server->sendContent_P("  var c=document.getElementById('elementsContainer');");
@@ -3024,7 +3027,7 @@ void setup() {
     } else if (trigger == "periodical") {
       int trigger_period = server->hasArg("trigger_period") ? server->arg("trigger_period").toInt() : 0;
       seq["trigger_period"] = trigger_period;
-    } else if (trigger == "device_online") {
+    } else if (trigger == "device_online" || trigger == "device_offline") {
       String trigger_ip = server->arg("trigger_ip");
       seq["trigger_ip"] = trigger_ip;
     }
@@ -4918,6 +4921,96 @@ void loop() {
                           // Device went offline, reset state
                           Serial.println(String("Device ") + triggerIP + " went offline");
                           trackingState->lastPeriodicTrigger = 0; // Mark as offline
+                        }
+                      }
+                    }
+                  } else {
+                    Serial.println(String("Invalid IP address for ping trigger: ") + triggerIP);
+                  }
+                }
+              }
+            }
+            
+            // Check device_offline triggers (ping-based) - opposite of device_online
+            if (trigger == "device_offline") {
+              String triggerIP = seq["trigger_ip"] | "";
+              if (triggerIP.length() > 0) {
+                // Check immediately on startup (first time), then at configured intervals
+                bool shouldCheck = !initialPingCheckDone || 
+                                  (currentMillis - lastPingCheck >= (unsigned long)(pingInterval * 1000));
+                
+                if (shouldCheck) {
+                  if (!initialPingCheckDone) {
+                    initialPingCheckDone = true;
+                    Serial.println("Initial device offline check on startup");
+                  }
+                  lastPingCheck = currentMillis;
+                  
+                  IPAddress targetIP;
+                  if (targetIP.fromString(triggerIP)) {
+                    // Find or create sequence state for tracking device offline status
+                    // Use a different key to distinguish from device_online triggers
+                    bool found = false;
+                    bool isFirstCheck = false;
+                    SequenceState* trackingState = nullptr;
+                    for (size_t j = 0; j < sequenceStates.size(); j++) {
+                      if (sequenceStates[j].sequenceIndex == static_cast<int>(i) && 
+                          sequenceStates[j].state == "waiting") {
+                        trackingState = &sequenceStates[j];
+                        found = true;
+                        break;
+                      }
+                    }
+                    if (!found) {
+                      // First time, create waiting state for tracking
+                      SequenceState state;
+                      state.sequenceIndex = i;
+                      state.state = "waiting";
+                      state.lastPeriodicTrigger = 2; // Use 2 to indicate "unknown/initial" state (0=offline, 1=online, 2=unknown)
+                      sequenceStates.push_back(state);
+                      trackingState = &sequenceStates[sequenceStates.size() - 1];
+                      isFirstCheck = true;
+                    }
+                    
+                    // Check if device is online using ICMP ping (more reliable than TCP connection test)
+                    yield(); // Prevent watchdog reset
+                    bool isOnline = Ping.ping(targetIP, 1); // Send 1 ping packet
+                    yield();
+                    
+                    if (isOnline) {
+                      Serial.println(String("Device ") + triggerIP + " is online (ping successful)");
+                    } else {
+                      // Log failure for debugging (but not every time to avoid spam)
+                      static unsigned long lastLogTime = 0;
+                      if (currentMillis - lastLogTime > 10000) { // Log every 10 seconds max
+                        Serial.println(String("Device ") + triggerIP + " appears offline (ping failed)");
+                        lastLogTime = currentMillis;
+                      }
+                    }
+                    
+                    if (trackingState) {
+                      unsigned long lastState = trackingState->lastPeriodicTrigger;
+                      
+                      // On first check (state == 2), just set the initial state without triggering
+                      if (lastState == 2 || isFirstCheck) {
+                        // This is the very first check - set initial state without triggering
+                        if (isOnline) {
+                          trackingState->lastPeriodicTrigger = 1; // Mark as online (was already online)
+                          Serial.println(String("Device ") + triggerIP + " is already online (will trigger when it goes offline)");
+                        } else {
+                          trackingState->lastPeriodicTrigger = 0; // Mark as offline (was already offline)
+                          Serial.println(String("Device ") + triggerIP + " is already offline (no trigger on startup)");
+                        }
+                      } else {
+                        // Subsequent checks - trigger only when device transitions from online to offline
+                        if (!isOnline && lastState == 1) {
+                          Serial.println(String("Device ") + triggerIP + " went offline, triggering sequence " + String(i));
+                          trackingState->lastPeriodicTrigger = 0; // Mark as offline
+                          startSequence(i);
+                        } else if (isOnline && lastState == 0) {
+                          // Device came online, reset state
+                          Serial.println(String("Device ") + triggerIP + " came online");
+                          trackingState->lastPeriodicTrigger = 1; // Mark as online
                         }
                       }
                     }
