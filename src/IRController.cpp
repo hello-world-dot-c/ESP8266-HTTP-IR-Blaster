@@ -22,6 +22,11 @@
 //+=============================================================================
 // #define enabledMQTT 0                                       // Enable MQTT; this disables lots of other code as the MQTT client is very memory intensive
 
+// MQTT TLS configuration - default to disabled TLS for memory savings
+#ifndef disableTLS
+#define disableTLS 1                                            // Set to 0 to enable TLS/SSL for MQTT (saves memory if 1)
+#endif
+
 // Feature flags - set to 0 to disable features and save memory
 // Note: These use #define for compile-time optimization
 #ifndef useWiFiManager
@@ -68,6 +73,12 @@ const uint16_t  pins2 = 5;                                     // Transmitting p
 const uint16_t  pins3 = 12;                                    // Transmitting preset 3
 const uint16_t  pinp1 = 13;                                    // Transmitting preset 4
 #endif
+
+// GPIO Output configuration (compile-time)
+const int GPIO_OUTPUT_COUNT = 2;                              // Number of GPIO outputs (0 to disable, max 8)
+const uint8_t GPIO_OUTPUT_PINS[8] = {2, 0};                   // GPIO pin numbers for each output (unused if count is 0)
+// Note: GPIO output states are saved/loaded from config.json and persist across reboots
+
 //+=============================================================================
 // User settings are above here
 
@@ -116,6 +127,12 @@ char static_ip[16] = "";
 char static_gw[16] = "";
 char static_sn[16] = "";
 char static_dns[16] = "";
+
+// GPIO Output runtime state (states persist in config.json)
+const int MAX_GPIO_OUTPUTS = 8;  // Maximum number of GPIO outputs
+int gpio_output_count = GPIO_OUTPUT_COUNT;  // Runtime count (from compile-time constant)
+uint8_t gpio_output_pins[MAX_GPIO_OUTPUTS];  // Runtime pin array (initialized from compile-time constant)
+bool gpio_output_states[MAX_GPIO_OUTPUTS] = {false, false};  // Initial states (LOW), persisted in config.json
 
 Ticker ticker;
 HTTPClient http;
@@ -182,6 +199,10 @@ void sendNTPpacket(IPAddress &address);
 #endif
 bool validEPOCH(time_t timenow, const char* source = nullptr);
 bool validateHMAC(String epid, String mid, String timestamp, String signature, IPAddress clientIP);
+#if enabledMQTT == 1
+boolean mqtt_enabled();
+void mqtt_callback(char* topic, byte * payload, unsigned int length);
+#endif
 
 class Code {
   public:
@@ -334,7 +355,7 @@ bool setupWifiSerial(bool resetConf) {
         yield();
         
         // Use JSON document sized appropriately for config file
-        DynamicJsonDocument json(512);  // Increased to ensure all values are loaded
+        DynamicJsonDocument json(512);  // Sufficient for timezone, ping_interval, hostname, and GPIO output states
         DeserializationError error = deserializeJson(json, buf.get());
         buf.reset();  // Free buffer immediately
         yield();
@@ -380,6 +401,23 @@ bool setupWifiSerial(bool resetConf) {
             pingInterval = json["ping_interval"];
             Serial.print("Loaded ping_interval: ");
             Serial.println(pingInterval);
+          }
+          // Load GPIO output states (pins are compile-time constants)
+          if (json.containsKey("gpio_output_states") && json["gpio_output_states"].is<JsonArray>()) {
+            JsonArray statesArray = json["gpio_output_states"];
+            int count = statesArray.size();
+            if (count > MAX_GPIO_OUTPUTS) count = MAX_GPIO_OUTPUTS;
+            // Only load states for the number of outputs configured at compile-time
+            int loadCount = (count < gpio_output_count) ? count : gpio_output_count;
+            for (int i = 0; i < loadCount; i++) {
+              gpio_output_states[i] = statesArray[i];
+            }
+            Serial.print("Loaded GPIO output states: ");
+            for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+              Serial.print(gpio_output_states[i] ? "HIGH" : "LOW");
+              if (i < gpio_output_count - 1) Serial.print(", ");
+            }
+            Serial.println();
           }
         } else {
           Serial.print("Error parsing config.json: ");
@@ -566,7 +604,7 @@ bool setupWifiSerial(bool resetConf) {
     // Save timezone, ping interval, and hostname to config.json (always save if changed, or if we're already saving config)
     if (timezoneChanged || pingIntervalChanged || hostnameChanged || wifiConfigChanged) {
       if (LittleFS.begin()) {
-        DynamicJsonDocument json(512);
+        DynamicJsonDocument json(512);  // Sufficient for timezone, ping_interval, hostname, and GPIO output states
         // Load existing config first to preserve other settings
         if (LittleFS.exists("/config.json")) {
           File configFile = LittleFS.open("/config.json", "r");
@@ -583,6 +621,17 @@ bool setupWifiSerial(bool resetConf) {
         // Always save hostname if it was changed, or if it exists and we're saving config
         if (hostnameChanged || strlen(host_name) > 0) {
           json["hostname"] = host_name;
+        }
+        // Save GPIO output states (pins are compile-time constants, only states persist)
+        JsonArray statesArray;
+        if (json.containsKey("gpio_output_states") && json["gpio_output_states"].is<JsonArray>()) {
+          statesArray = json["gpio_output_states"].to<JsonArray>();
+          statesArray.clear();
+        } else {
+          statesArray = json.createNestedArray("gpio_output_states");
+        }
+        for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+          statesArray.add(gpio_output_states[i]);
         }
         File configFile = LittleFS.open("/config.json", "w");
         if (configFile) {
@@ -2159,9 +2208,28 @@ void setup() {
   Serial.print(" set to: ");
   Serial.println(digitalRead(configpin));
   
+  // Initialize GPIO output pins array from compile-time constants
+  for (int i = 0; i < GPIO_OUTPUT_COUNT && i < MAX_GPIO_OUTPUTS; i++) {
+    gpio_output_pins[i] = GPIO_OUTPUT_PINS[i];
+  }
+  gpio_output_count = GPIO_OUTPUT_COUNT;
+
   // Setup WiFi first (before initializing Code arrays to save memory during setup)
+  // This also loads config.json which contains GPIO output states
   if (!setupWifi(digitalRead(configpin) == LOW))
     return;
+
+  // Initialize GPIO outputs and restore states (after config is loaded)
+  for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+    pinMode(gpio_output_pins[i], OUTPUT);
+    digitalWrite(gpio_output_pins[i], gpio_output_states[i] ? HIGH : LOW);
+    Serial.print("GPIO output ");
+    Serial.print(i);
+    Serial.print(" (pin ");
+    Serial.print(gpio_output_pins[i]);
+    Serial.print(") set to ");
+    Serial.println(gpio_output_states[i] ? "HIGH" : "LOW");
+  }
 
   Serial.println("WiFi configuration complete");
   
@@ -3545,6 +3613,140 @@ void setup() {
     }
   });
 
+  server->on("/setoutputs", []() {
+    Serial.println("Connection received endpoint '/setoutputs'");
+
+    if (securityCheck(server, user_id)) {
+      if (gpio_output_count == 0) {
+        sendCorsHeaders();
+        server->send(200, "application/json", "{\"status\":\"error\",\"msg\":\"GPIO outputs are disabled\"}");
+        return;
+      }
+
+      // Check if JSON body is provided
+      if (server->hasArg("plain")) {
+        String body = server->arg("plain");
+        DynamicJsonDocument doc(512);
+        DeserializationError error = deserializeJson(doc, body);
+        if (!error && doc.is<JsonObject>()) {
+          bool stateChanged = false;
+          JsonObject obj = doc.as<JsonObject>();
+          for (JsonPair pair : obj) {
+            int outputIndex = atoi(pair.key().c_str());
+            if (outputIndex >= 0 && outputIndex < gpio_output_count && outputIndex < MAX_GPIO_OUTPUTS) {
+              bool newState = pair.value().as<bool>();
+              gpio_output_states[outputIndex] = newState;
+              digitalWrite(gpio_output_pins[outputIndex], newState ? HIGH : LOW);
+              stateChanged = true;
+              Serial.print("GPIO output ");
+              Serial.print(outputIndex);
+              Serial.print(" (pin ");
+              Serial.print(gpio_output_pins[outputIndex]);
+              Serial.print(") set to ");
+              Serial.println(newState ? "HIGH" : "LOW");
+            }
+          }
+          if (stateChanged) {
+            // Save states to config.json
+            if (LittleFS.begin()) {
+              DynamicJsonDocument json(1024);
+              if (LittleFS.exists("/config.json")) {
+                File configFile = LittleFS.open("/config.json", "r");
+                if (configFile) {
+                  size_t size = configFile.size();
+                  std::unique_ptr<char[]> buf(new char[size]);
+                  configFile.readBytes(buf.get(), size);
+                  deserializeJson(json, buf.get());
+                  configFile.close();
+                }
+              }
+              JsonArray statesArray;
+              if (json.containsKey("gpio_output_states") && json["gpio_output_states"].is<JsonArray>()) {
+                statesArray = json["gpio_output_states"].to<JsonArray>();
+                statesArray.clear();
+              } else {
+                statesArray = json.createNestedArray("gpio_output_states");
+              }
+              for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+                statesArray.add(gpio_output_states[i]);
+              }
+              File configFile = LittleFS.open("/config.json", "w");
+              if (configFile) {
+                serializeJson(json, configFile);
+                configFile.close();
+              }
+            }
+            sendCorsHeaders();
+            server->send(200, "application/json", "{\"status\":\"OK\"}");
+          } else {
+            sendCorsHeaders();
+            server->send(200, "application/json", "{\"status\":\"error\",\"msg\":\"No valid outputs updated\"}");
+          }
+          return;
+        }
+      }
+
+      // URL parameter format: /setoutputs?output=0&state=1&pass=xxx
+      if (server->hasArg("output") && server->hasArg("state")) {
+        int outputIndex = server->arg("output").toInt();
+        int stateValue = server->arg("state").toInt();
+        if (outputIndex >= 0 && outputIndex < gpio_output_count && outputIndex < MAX_GPIO_OUTPUTS) {
+          bool newState = (stateValue != 0);
+          gpio_output_states[outputIndex] = newState;
+          digitalWrite(gpio_output_pins[outputIndex], newState ? HIGH : LOW);
+          Serial.print("GPIO output ");
+          Serial.print(outputIndex);
+          Serial.print(" (pin ");
+          Serial.print(gpio_output_pins[outputIndex]);
+          Serial.print(") set to ");
+          Serial.println(newState ? "HIGH" : "LOW");
+          
+          // Save states to config.json
+          if (LittleFS.begin()) {
+            DynamicJsonDocument json(1024);
+            if (LittleFS.exists("/config.json")) {
+              File configFile = LittleFS.open("/config.json", "r");
+              if (configFile) {
+                size_t size = configFile.size();
+                std::unique_ptr<char[]> buf(new char[size]);
+                configFile.readBytes(buf.get(), size);
+                deserializeJson(json, buf.get());
+                configFile.close();
+              }
+            }
+            JsonArray statesArray;
+            if (json.containsKey("gpio_output_states") && json["gpio_output_states"].is<JsonArray>()) {
+              statesArray = json["gpio_output_states"].to<JsonArray>();
+              statesArray.clear();
+            } else {
+              statesArray = json.createNestedArray("gpio_output_states");
+            }
+            for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+              statesArray.add(gpio_output_states[i]);
+            }
+            File configFile = LittleFS.open("/config.json", "w");
+            if (configFile) {
+              serializeJson(json, configFile);
+              configFile.close();
+            }
+          }
+          
+          sendCorsHeaders();
+          server->send(200, "application/json", "{\"status\":\"OK\"}");
+        } else {
+          sendCorsHeaders();
+          server->send(200, "application/json", "{\"status\":\"error\",\"msg\":\"Invalid output index\"}");
+        }
+      } else {
+        sendCorsHeaders();
+        server->send(200, "application/json", "{\"status\":\"error\",\"msg\":\"Missing output or state parameter\"}");
+      }
+    } else {
+      sendCorsHeaders();
+      server->send(401, "application/json", "{\"status\":\"error\",\"msg\":\"Unauthorized\"}");
+    }
+  });
+
   server->on("/state", []() {
     Serial.println("Connection received endpoint '/state'");
 
@@ -4146,7 +4348,22 @@ void sendHomePage(String message, String header, int type, int httpcode) {
   server->sendContent_P(("            <li><span class='badge'>GPIO " + String(pins1) + "</span> Transmitter 1 </li>\n").c_str());
   server->sendContent_P(("            <li><span class='badge'>GPIO " + String(pins2) + "</span> Transmitter 2 </li>\n").c_str());
   server->sendContent_P(("            <li><span class='badge'>GPIO " + String(pins3) + "</span> Transmitter 3 </li>\n").c_str());
-  server->sendContent_P(("            <li><span class='badge'>GPIO " + String(pinp1) + "</span> State </li></ul>\n").c_str());
+  server->sendContent_P(("            <li><span class='badge'>GPIO " + String(pinp1) + "</span> State </li>\n").c_str());
+  // Display GPIO outputs if enabled
+  if (gpio_output_count > 0) {
+    for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+      String stateStr = gpio_output_states[i] ? "HIGH" : "LOW";
+      server->sendContent_P(("            <li><span class='badge'>GPIO " + String(gpio_output_pins[i]) + "</span> Output " + String(i) + " <span class='badge'>" + stateStr + "</span></li>\n").c_str());
+    }
+  }
+  // Display GPIO outputs if enabled
+  if (gpio_output_count > 0) {
+    for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
+      String stateStr = gpio_output_states[i] ? "HIGH" : "LOW";
+      server->sendContent_P(("            <li><span class='badge'>GPIO " + String(gpio_output_pins[i]) + "</span> Output " + String(i) + " <span class='badge'>" + stateStr + "</span></li>\n").c_str());
+    }
+  }
+  server->sendContent_P("          </ul>\n");
   server->sendContent_P("        </div>\n");
   server->sendContent_P("      </div>\n");
   sendFooter();
