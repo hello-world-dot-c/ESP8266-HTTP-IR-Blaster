@@ -4356,13 +4356,6 @@ void sendHomePage(String message, String header, int type, int httpcode) {
       server->sendContent_P(("            <li><span class='badge'>GPIO " + String(gpio_output_pins[i]) + "</span> Output " + String(i) + " <span class='badge'>" + stateStr + "</span></li>\n").c_str());
     }
   }
-  // Display GPIO outputs if enabled
-  if (gpio_output_count > 0) {
-    for (int i = 0; i < gpio_output_count && i < MAX_GPIO_OUTPUTS; i++) {
-      String stateStr = gpio_output_states[i] ? "HIGH" : "LOW";
-      server->sendContent_P(("            <li><span class='badge'>GPIO " + String(gpio_output_pins[i]) + "</span> Output " + String(i) + " <span class='badge'>" + stateStr + "</span></li>\n").c_str());
-    }
-  }
   server->sendContent_P("          </ul>\n");
   server->sendContent_P("        </div>\n");
   server->sendContent_P("      </div>\n");
